@@ -83,6 +83,7 @@ android {
 
     defaultConfig {
         applicationId = "com.music.bitchord"
+        manifestPlaceholders["launcherLabel"] = "@string/app_name"
         // 26 keeps reach wide; real-time blur (RenderEffect) kicks in on API 31+,
         // Haze falls back to a translucent scrim below that.
         minSdk = 26
@@ -143,7 +144,9 @@ android {
         create("dev") {
             dimension = "env"
             applicationId = "com.dev.bitchord"
-            resValue("string", "app_name", "BitChord Dev")
+            val linkAppName = "Bitchord Link"
+            manifestPlaceholders["launcherLabel"] = linkAppName
+            resValue("string", "app_name", linkAppName)
             buildConfigField("String", "UPDATE_APK_PREFIX", "\"BitChord-4pril-\"")
             buildConfigField("String", "UPDATE_REPOSITORY", "\"04pril/BitChord-Android\"")
             buildConfigField("String", "UPDATE_TAG_PREFIX", "\"4pril-android-v\"")

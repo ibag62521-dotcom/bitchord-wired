@@ -141,15 +141,19 @@ jobs:
           test "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq '.isPrivate')" = true
           apk="app/build/outputs/apk/dev/optimized/app-dev-arm64-v8a-optimized.apk"
           test -s "$apk"
+          aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          test -x "$aapt"
+          "$aapt" dump badging "$apk" > "$RUNNER_TEMP/bitchord-link-badging.txt"
+          grep -Fx "application-label:'Bitchord Link'" "$RUNNER_TEMP/bitchord-link-badging.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/bit-chord-apk-entries.txt"
           grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"
           mkdir -p private-download
-          cp "$apk" private-download/BitChord-WireGuard-arm64-v8a.apk
-          (cd private-download && sha256sum BitChord-WireGuard-arm64-v8a.apk > SHA256SUMS.txt)
+          cp "$apk" private-download/Bitchord-Link-arm64-v8a.apk
+          (cd private-download && sha256sum Bitchord-Link-arm64-v8a.apk > SHA256SUMS.txt)
           gh release create "bitchord-wired-apk-$GITHUB_RUN_NUMBER" private-download/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "BitChord Wired Android test APK #$GITHUB_RUN_NUMBER" \
-            --notes "ARM64 optimized development APK with the embedded WireGuard engine and the updated Network and proxy screen. Signed with the build runner's Android debug key."
+            --title "Bitchord Link Android test APK #$GITHUB_RUN_NUMBER" \
+            --notes "ARM64 optimized development APK with the embedded WireGuard engine and matching settings switches and the Network and proxy menu below Direct stream from source. Signed with the build runner's Android debug key."
       # Each successful feature-branch build creates a clearly labeled pre-release
       # with installable APK assets, so testers need no Morphe patcher or Actions ZIP.
       - name: Publish installable Android test APK to Releases
