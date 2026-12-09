@@ -127,6 +127,29 @@ jobs:
           path: distribution/*
           if-no-files-found: error
           retention-days: 30
+      - name: Attach the Galaxy S24+ APK to a private test release
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository == 'ibag62521-dotcom/bitchord-wired' &&
+          github.event.repository.private &&
+          contains(github.event.head_commit.message, '[private-apk]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq '.isPrivate')" = true
+          apk="app/build/outputs/apk/dev/optimized/app-dev-arm64-v8a-optimized.apk"
+          test -s "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/bit-chord-apk-entries.txt"
+          grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"
+          mkdir -p private-download
+          cp "$apk" private-download/BitChord-WireGuard-arm64-v8a.apk
+          (cd private-download && sha256sum BitChord-WireGuard-arm64-v8a.apk > SHA256SUMS.txt)
+          gh release create "bitchord-wired-apk-$GITHUB_RUN_NUMBER" private-download/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "BitChord Wired Android test APK #$GITHUB_RUN_NUMBER" \
+            --notes "ARM64 optimized development APK with the embedded WireGuard engine and the updated Network and proxy screen. Signed with the build runner's Android debug key."
       # Each successful feature-branch build creates a clearly labeled pre-release
       # with installable APK assets, so testers need no Morphe patcher or Actions ZIP.
       - name: Publish installable Android test APK to Releases
