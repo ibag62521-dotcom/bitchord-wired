@@ -127,6 +127,9 @@ jobs:
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=bitchord-link\nkeyPassword=%s\n' \
             "$key_file" "$BITCHORD_LINK_KEY_PASSWORD" "$BITCHORD_LINK_KEY_PASSWORD" > keystore.properties
           printf 'BITCHORD_LINK_RELEASE_RUN=%s\n' "$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          if [ ! -r "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          fi
       - name: Load the fork's persistent signing key
         if: inputs.publish_prerelease
         env:
@@ -193,9 +196,11 @@ jobs:
           fi
           aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
           test -x "$aapt"
-          tools_dir="$(dirname "$aapt")"
-          apksigner="$tools_dir/apksigner"
+          signing_tools="$ANDROID_HOME/build-tools/35.0.0"
+          apksigner="$signing_tools/apksigner"
+          apk_verify_jar="$signing_tools/lib/apksigner.jar"
           test -x "$apksigner"
+          test -r "$apk_verify_jar"
           badging="$("$aapt" dump badging "$apk")"
           package_line="$(grep '^package:' <<< "$badging" | head -n 1)"
           printf '%s\n' "$package_line"
@@ -222,8 +227,7 @@ jobs:
           mkdir -p private-download
           output=private-download/Bitchord-Link-arm64-v8a.apk
           certificate_digest() {
-            "$apksigner" verify --print-certs "$1" | \
-              sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr 'A-F' 'a-f'
+            java --class-path "$apk_verify_jar" .github/scripts/ApkSignerDigest.java "$1"
           }
           if [ "$(certificate_digest "$apk")" = "$BITCHORD_LINK_SIGNER_SHA256" ]; then
             cp "$apk" "$output"
