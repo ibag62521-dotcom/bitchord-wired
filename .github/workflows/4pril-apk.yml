@@ -182,24 +182,66 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq '.isPrivate')" = true
+          if [ "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq '.isPrivate')" != true ]; then
+            echo '::error::The update destination must be private.'
+            exit 1
+          fi
           apk="app/build/outputs/apk/dev/optimized/app-dev-arm64-v8a-optimized.apk"
-          test -s "$apk"
+          if [ ! -s "$apk" ]; then
+            echo '::error::The arm64 APK is missing.'
+            exit 1
+          fi
           aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
           test -x "$aapt"
           tools_dir="$(dirname "$aapt")"
-          signer="$("$tools_dir/apksigner" verify --print-certs "$apk" | \
-            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-          test "$signer" = "$BITCHORD_LINK_SIGNER_SHA256"
+          apksigner="$tools_dir/apksigner"
+          test -x "$apksigner"
           badging="$("$aapt" dump badging "$apk")"
+          package_line="$(grep '^package:' <<< "$badging" | head -n 1)"
+          printf '%s\n' "$package_line"
           expected_code="$((1000000 + GITHUB_RUN_NUMBER))"
-          version="$(sed -n "s/^package: name='com.dev.bitchord' versionCode='$expected_code' versionName='\([0-9.]*\)'.*/\1/p" <<< "$badging")"
-          test -n "$version"
-          grep -Fx "application-label:'Bitchord Link'" <<< "$badging"
+          if [[ "$package_line" != *"name='com.dev.bitchord'"* ||
+                "$package_line" != *"versionCode='$expected_code'"* ]]; then
+            echo "::error::Expected package com.dev.bitchord and version code $expected_code."
+            exit 1
+          fi
+          version="$(sed -n "s/.* versionName='\([0-9.]*\)'.*/\1/p" <<< "$package_line")"
+          if [ -z "$version" ]; then
+            echo '::error::The APK version name is missing or malformed.'
+            exit 1
+          fi
+          if ! grep -Fx "application-label:'Bitchord Link'" <<< "$badging"; then
+            echo '::error::The APK label is not Bitchord Link.'
+            exit 1
+          fi
           unzip -Z1 "$apk" > "$RUNNER_TEMP/bit-chord-apk-entries.txt"
-          grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"
+          if ! grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"; then
+            echo '::error::The arm64 WireGuard engine is missing.'
+            exit 1
+          fi
           mkdir -p private-download
-          cp "$apk" private-download/Bitchord-Link-arm64-v8a.apk
+          output=private-download/Bitchord-Link-arm64-v8a.apk
+          certificate_digest() {
+            "$apksigner" verify --print-certs "$1" | \
+              sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr 'A-F' 'a-f'
+          }
+          if [ "$(certificate_digest "$apk")" = "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            cp "$apk" "$output"
+          else
+            echo 'Signing the packaged APK with the permanent Bitchord Link certificate.'
+            BITCHORD_LINK_KEY_PASSWORD="$(sed -n 's/^storePassword=//p' keystore.properties)"
+            test -n "$BITCHORD_LINK_KEY_PASSWORD"
+            echo "::add-mask::$BITCHORD_LINK_KEY_PASSWORD"
+            export BITCHORD_LINK_KEY_PASSWORD
+            "$apksigner" sign --ks "$RUNNER_TEMP/bitchord-link.p12" --ks-type PKCS12 \
+              --ks-key-alias bitchord-link --ks-pass env:BITCHORD_LINK_KEY_PASSWORD \
+              --key-pass env:BITCHORD_LINK_KEY_PASSWORD --out "$output" "$apk"
+            rm -f "$output.idsig"
+          fi
+          if [ "$(certificate_digest "$output")" != "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            echo '::error::The APK certificate does not match the permanent update key.'
+            exit 1
+          fi
           (cd private-download && sha256sum Bitchord-Link-arm64-v8a.apk > SHA256SUMS.txt)
           gh release create "bitchord-link-v$version" private-download/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \

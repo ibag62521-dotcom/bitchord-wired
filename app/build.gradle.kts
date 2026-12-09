@@ -67,6 +67,9 @@ val addonAuthServer: String = (
 
 // See the root build.gradle.kts: one version for the phone and its watch app.
 val betaSuffix = rootProject.extra["bitchordBetaSuffix"] as String
+val linkReleaseRun = providers.environmentVariable("BITCHORD_LINK_RELEASE_RUN").orNull?.toInt()
+linkReleaseRun?.let { require(it in 1..100_000) { "Invalid Bitchord Link release run number" } }
+val linkVersionName = linkReleaseRun?.let { "${rootProject.extra["bitchordVersionName"]}.$it" }
 
 android {
     namespace = "com.music.bitchord"
@@ -144,11 +147,9 @@ android {
         create("dev") {
             dimension = "env"
             applicationId = "com.dev.bitchord"
-            providers.environmentVariable("BITCHORD_LINK_RELEASE_RUN").orNull?.let { run ->
-                val releaseRun = run.toInt()
-                require(releaseRun in 1..100_000) { "Invalid Bitchord Link release run number" }
-                versionCode = 1_000_000 + releaseRun
-                versionName = "${rootProject.extra["bitchordVersionName"]}.$releaseRun"
+            linkReleaseRun?.let { run ->
+                versionCode = 1_000_000 + run
+                versionName = linkVersionName
             }
             val linkAppName = "Bitchord Link"
             manifestPlaceholders["launcherLabel"] = linkAppName
@@ -587,6 +588,17 @@ abstract class BundleWearApk : DefaultTask() {
             }
         }
         out.resolve("BitChordWear.sha256").writeText(digest.digest().joinToString("") { "%02x".format(it) })
+    }
+}
+
+if (linkReleaseRun != null) {
+    androidComponents.onVariants { variant ->
+        if (variant.productFlavors.any { it.first == "env" && it.second == "dev" }) {
+            variant.outputs.forEach { output ->
+                output.versionCode.set(1_000_000 + linkReleaseRun)
+                output.versionName.set(requireNotNull(linkVersionName))
+            }
+        }
     }
 }
 
