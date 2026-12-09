@@ -79,7 +79,6 @@ import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.WebAssetOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Waves
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
@@ -530,20 +529,6 @@ fun SettingsScreen(
                         onClick = onSources,
                     )
                 }
-                val proxyTitle = stringResource(R.string.fourpril_proxy_settings_title)
-                val proxySubtitle = stringResource(R.string.fourpril_proxy_settings_subtitle)
-                row(proxyTitle, proxySubtitle, "proxy", "wireguard") {
-                    SettingsRow(
-                        icon = Icons.Rounded.Wifi,
-                        title = proxyTitle,
-                        subtitle = proxySubtitle,
-                        onClick = {
-                            context.startActivity(
-                                Intent(context, com.music.bitchord.proxy.AppProxySettingsActivity::class.java),
-                            )
-                        },
-                    )
-                }
                 // One line on purpose: it qualifies the row above rather than
                 // being a setting of its own, so it reads as part of Sources.
                 val directSourceTitle = stringResource(R.string.direct_source_stream)
@@ -558,6 +543,20 @@ fun SettingsScreen(
                         onCheckedChange = AppSettings::setDirectSourceStream,
                         subtitle = stringResource(R.string.direct_source_stream_in_party).takeIf { party.inParty },
                         enabled = !party.inParty,
+                    )
+                }
+                val proxyTitle = stringResource(R.string.fourpril_proxy_settings_title)
+                val proxySubtitle = stringResource(R.string.fourpril_proxy_settings_subtitle)
+                row(proxyTitle, proxySubtitle, "proxy", "wireguard") {
+                    SettingsRow(
+                        icon = SfIcons.Dns,
+                        title = proxyTitle,
+                        subtitle = proxySubtitle,
+                        onClick = {
+                            context.startActivity(
+                                Intent(context, com.music.bitchord.proxy.AppProxySettingsActivity::class.java),
+                            )
+                        },
                     )
                 }
                 val onWifiTitle = stringResource(R.string.on_wifi)

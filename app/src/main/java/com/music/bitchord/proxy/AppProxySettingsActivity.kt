@@ -27,8 +27,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +52,7 @@ import com.music.bitchord.data.Http
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.ThemeMode
 import com.music.bitchord.ui.components.FrostedTopBar
+import com.music.bitchord.ui.components.IosSwitch
 import com.music.bitchord.ui.icons.SfIcons
 import com.music.bitchord.ui.screens.RowDivider
 import com.music.bitchord.ui.screens.SettingsGroup
@@ -149,15 +148,10 @@ class AppProxySettingsActivity : AppCompatActivity() {
                             title = stringResource(R.string.fourpril_proxy_use),
                             enabled = canEdit,
                             trailing = {
-                                Switch(
+                                IosSwitch(
                                     checked = useProxy,
                                     onCheckedChange = changeProxy,
                                     enabled = canEdit,
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.White,
-                                        checkedTrackColor = Color(0xFF298C46),
-                                    ),
-                                    modifier = Modifier.padding(start = 4.dp),
                                 )
                             },
                         )
