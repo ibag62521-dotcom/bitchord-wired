@@ -2,7 +2,7 @@ name: 4pril Android test APK
 
 on:
   push:
-    branches: [feat/app-local-proxy, update/android-v1.10]
+    branches: [main, feat/app-local-proxy, update/android-v1.10]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   android-test-apk:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || github.repository == 'ibag62521-dotcom/bitchord-wired'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -99,9 +100,8 @@ jobs:
       # resource-shrunk optimized variant. All original rendering code stays.
       - name: Assemble R8-optimized direct-install development APK
         run: bash ./gradlew --no-daemon :app:assembleDevOptimized
-      - name: Run unit tests (report locale completeness failures separately)
+      - name: Run unit tests
         if: ${{ !inputs.publish_prerelease }}
-        continue-on-error: true
         run: bash ./gradlew --no-daemon :app:testDevDebugUnitTest
       - name: Collect clearly labeled test APKs
         if: ${{ !inputs.publish_prerelease }}
@@ -118,8 +118,10 @@ jobs:
           done
           ls distribution/*.apk
           sha256sum distribution/*.apk > distribution/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - name: Upload the WireGuard test APK
+        uses: actions/upload-artifact@v4
         if: ${{ !inputs.publish_prerelease }}
+        continue-on-error: true
         with:
           name: BitChord-4pril-Android-TEST-APK
           path: distribution/*

@@ -48,7 +48,9 @@ jobs:
       - name: Build the dev APK
         run: ./gradlew assembleDevDebug
 
+      # The account-wide upload quota can prevent delivery after a valid build.
       - name: Upload the dev APK
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: bitchord-dev-debug
@@ -56,6 +58,7 @@ jobs:
 
       - name: Upload test reports
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: android-test-reports

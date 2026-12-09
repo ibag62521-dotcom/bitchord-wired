@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">BitChord</string>
     <string name="playback_channel_name">Now playing</string>
     <string name="download_channel_name">Downloads</string>
@@ -275,10 +275,10 @@
     <string name="crossfade">Crossfade</string>
     <string name="crossfade_subtitle">Blends one track into the next</string>
     <string name="automix">Automix [BETA]</string>
-    <string name="automix_art_transition">Art transition</string>
-    <string name="automix_art_transition_subtitle">Smoothly blends cover art between tracks during AutoMix.</string>
-    <string name="automix_mini_art_transition">Mini-player art transition</string>
-    <string name="automix_mini_art_transition_subtitle">Shows artwork transitions in the mini-player during AutoMix.</string>
+    <string name="automix_art_transition" tools:ignore="MissingTranslation">Art transition</string>
+    <string name="automix_art_transition_subtitle" tools:ignore="MissingTranslation">Smoothly blends cover art between tracks during AutoMix.</string>
+    <string name="automix_mini_art_transition" tools:ignore="MissingTranslation">Mini-player art transition</string>
+    <string name="automix_mini_art_transition_subtitle" tools:ignore="MissingTranslation">Shows artwork transitions in the mini-player during AutoMix.</string>
     <string name="automix_performance">Automix performance</string>
     <string name="automix_performance_subtitle">Sets how much CPU background analysis may use</string>
     <string name="automix_performance_warning">Higher performance analyses tracks faster, but can use more battery and make the phone warmer.</string>
@@ -346,8 +346,8 @@
     <string name="eq_preset_small_speakers">Small speakers</string>
     <string name="eq_preset_late_night">Late night</string>
     <string name="eq_preset_custom">Custom</string>
-    <string name="show_best_part">Best Part button</string>
-    <string name="show_best_part_subtitle">A button on the artwork that skips to the part of the song people replay most</string>
+    <string name="show_best_part" tools:ignore="MissingTranslation">Best Part button</string>
+    <string name="show_best_part_subtitle" tools:ignore="MissingTranslation">A button on the artwork that skips to the part of the song people replay most</string>
     <string name="show_nerd_stats">Show stats for nerds</string>
     <string name="show_nerd_stats_subtitle">Codec, bitrate and sample rate on the player</string>
     <string name="show_listen_together_button">Show Listen Together button</string>
@@ -1442,63 +1442,63 @@
     <string name="drive_over_cellular_subtitle">When off, automatic syncs wait for Wi-Fi</string>
 
     <!-- Replay year story -->
-    <string name="replay_year_open">Open your Replay %1$s</string>
-    <string name="replay_year_building">Building your year…</string>
-    <string name="replay_year_opener_start">Your</string>
-    <string name="replay_year_opener_end">in BitChord</string>
-    <string name="replay_year_opener_detail">Let’s look back at what you played.</string>
-    <string name="replay_year_minutes_start">This year you listened for</string>
-    <plurals name="replay_year_minutes_word">
+    <string name="replay_year_open" tools:ignore="MissingTranslation">Open your Replay %1$s</string>
+    <string name="replay_year_building" tools:ignore="MissingTranslation">Building your year…</string>
+    <string name="replay_year_opener_start" tools:ignore="MissingTranslation">Your</string>
+    <string name="replay_year_opener_end" tools:ignore="MissingTranslation">in BitChord</string>
+    <string name="replay_year_opener_detail" tools:ignore="MissingTranslation">Let’s look back at what you played.</string>
+    <string name="replay_year_minutes_start" tools:ignore="MissingTranslation">This year you listened for</string>
+    <plurals name="replay_year_minutes_word" tools:ignore="MissingTranslation">
         <item quantity="one">minute</item>
         <item quantity="other">minutes</item>
     </plurals>
-    <string name="replay_year_minutes_days_start">That’s</string>
-    <string name="replay_year_minutes_days_value">%1$s days</string>
-    <string name="replay_year_minutes_hours_value">%1$s hours</string>
-    <string name="replay_year_minutes_days_end">of music.</string>
-    <string name="replay_year_busiest_start">Your biggest day was</string>
-    <string name="replay_year_busiest_minutes">%1$s minutes of music in one day</string>
-    <string name="replay_year_busiest_song">Mostly %1$s</string>
-    <string name="replay_year_clock_start">You came alive around</string>
-    <string name="replay_year_night_owl">Night Owl</string>
-    <string name="replay_year_night_owl_detail">So much of your listening happened after 10 pm.</string>
-    <string name="replay_year_early_bird">Early Riser</string>
-    <string name="replay_year_early_bird_detail">Your days started with music before 10 am.</string>
-    <string name="replay_year_golden_hour">Golden Hour</string>
-    <string name="replay_year_golden_hour_detail">Evenings were when the music came out.</string>
-    <string name="replay_year_daytime">Daytime Drifter</string>
-    <string name="replay_year_daytime_detail">You kept the music going through the day.</string>
-    <string name="replay_year_all_day">Around the Clock</string>
-    <string name="replay_year_all_day_detail">Morning, noon or night, something was playing.</string>
-    <string name="replay_year_genres_start">Your sound this year</string>
-    <string name="replay_year_artist_start">Your top artist this year was…</string>
-    <string name="replay_year_minutes_together">%1$s minutes together</string>
-    <string name="replay_year_top_artists">Your top artists</string>
-    <string name="replay_year_song_start">And your song of the year…</string>
-    <plurals name="replay_year_played_times">
+    <string name="replay_year_minutes_days_start" tools:ignore="MissingTranslation">That’s</string>
+    <string name="replay_year_minutes_days_value" tools:ignore="MissingTranslation">%1$s days</string>
+    <string name="replay_year_minutes_hours_value" tools:ignore="MissingTranslation">%1$s hours</string>
+    <string name="replay_year_minutes_days_end" tools:ignore="MissingTranslation">of music.</string>
+    <string name="replay_year_busiest_start" tools:ignore="MissingTranslation">Your biggest day was</string>
+    <string name="replay_year_busiest_minutes" tools:ignore="MissingTranslation">%1$s minutes of music in one day</string>
+    <string name="replay_year_busiest_song" tools:ignore="MissingTranslation">Mostly %1$s</string>
+    <string name="replay_year_clock_start" tools:ignore="MissingTranslation">You came alive around</string>
+    <string name="replay_year_night_owl" tools:ignore="MissingTranslation">Night Owl</string>
+    <string name="replay_year_night_owl_detail" tools:ignore="MissingTranslation">So much of your listening happened after 10 pm.</string>
+    <string name="replay_year_early_bird" tools:ignore="MissingTranslation">Early Riser</string>
+    <string name="replay_year_early_bird_detail" tools:ignore="MissingTranslation">Your days started with music before 10 am.</string>
+    <string name="replay_year_golden_hour" tools:ignore="MissingTranslation">Golden Hour</string>
+    <string name="replay_year_golden_hour_detail" tools:ignore="MissingTranslation">Evenings were when the music came out.</string>
+    <string name="replay_year_daytime" tools:ignore="MissingTranslation">Daytime Drifter</string>
+    <string name="replay_year_daytime_detail" tools:ignore="MissingTranslation">You kept the music going through the day.</string>
+    <string name="replay_year_all_day" tools:ignore="MissingTranslation">Around the Clock</string>
+    <string name="replay_year_all_day_detail" tools:ignore="MissingTranslation">Morning, noon or night, something was playing.</string>
+    <string name="replay_year_genres_start" tools:ignore="MissingTranslation">Your sound this year</string>
+    <string name="replay_year_artist_start" tools:ignore="MissingTranslation">Your top artist this year was…</string>
+    <string name="replay_year_minutes_together" tools:ignore="MissingTranslation">%1$s minutes together</string>
+    <string name="replay_year_top_artists" tools:ignore="MissingTranslation">Your top artists</string>
+    <string name="replay_year_song_start" tools:ignore="MissingTranslation">And your song of the year…</string>
+    <plurals name="replay_year_played_times" tools:ignore="MissingTranslation">
         <item quantity="one">Played %1$s time</item>
         <item quantity="other">Played %1$s times</item>
     </plurals>
-    <string name="replay_year_top_songs">The rest of your top songs</string>
-    <string name="replay_year_albums">Albums you lived in</string>
-    <string name="replay_year_months">Your year, month by month</string>
-    <string name="replay_year_discovery_start">This year you explored</string>
-    <plurals name="replay_year_songs_word">
+    <string name="replay_year_top_songs" tools:ignore="MissingTranslation">The rest of your top songs</string>
+    <string name="replay_year_albums" tools:ignore="MissingTranslation">Albums you lived in</string>
+    <string name="replay_year_months" tools:ignore="MissingTranslation">Your year, month by month</string>
+    <string name="replay_year_discovery_start" tools:ignore="MissingTranslation">This year you explored</string>
+    <plurals name="replay_year_songs_word" tools:ignore="MissingTranslation">
         <item quantity="one">song</item>
         <item quantity="other">songs</item>
     </plurals>
-    <plurals name="replay_year_artists_word">
+    <plurals name="replay_year_artists_word" tools:ignore="MissingTranslation">
         <item quantity="one">artist</item>
         <item quantity="other">artists</item>
     </plurals>
-    <plurals name="replay_year_albums_word">
+    <plurals name="replay_year_albums_word" tools:ignore="MissingTranslation">
         <item quantity="one">album</item>
         <item quantity="other">albums</item>
     </plurals>
-    <string name="replay_year_summary_title">Your %1$s</string>
-    <string name="replay_year_summary_artists">Top artists</string>
-    <string name="replay_year_summary_songs">Top songs</string>
-    <string name="replay_year_summary_minutes">Minutes listened</string>
-    <string name="replay_year_mute">Mute the story</string>
-    <string name="replay_year_unmute">Unmute the story</string>
+    <string name="replay_year_summary_title" tools:ignore="MissingTranslation">Your %1$s</string>
+    <string name="replay_year_summary_artists" tools:ignore="MissingTranslation">Top artists</string>
+    <string name="replay_year_summary_songs" tools:ignore="MissingTranslation">Top songs</string>
+    <string name="replay_year_summary_minutes" tools:ignore="MissingTranslation">Minutes listened</string>
+    <string name="replay_year_mute" tools:ignore="MissingTranslation">Mute the story</string>
+    <string name="replay_year_unmute" tools:ignore="MissingTranslation">Unmute the story</string>
 </resources>

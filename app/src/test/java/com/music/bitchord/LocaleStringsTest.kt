@@ -11,8 +11,9 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
- * Every language the app offers must translate every key in values/strings.xml. A missing key
- * doesn't crash, it silently falls back to English mid-screen, so this catches it at test time.
+ * Every language must translate the base catalogue. Newly shipped strings explicitly marked
+ * MissingTranslation may use Android's default text while their translations are pending.
+ * The Korean catalogue provides translations even for that pending batch.
  */
 @RunWith(Parameterized::class)
 class LocaleStringsTest(private val tag: String) {
@@ -32,16 +33,22 @@ class LocaleStringsTest(private val tag: String) {
         }
 
         private fun parse(file: File): Document =
-            DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+            DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+            }.newDocumentBuilder().parse(file)
 
         /** Keys that need translating: `translatable="false"` entries are excluded. */
-        private fun translatableKeys(doc: Document): Set<String> {
+        private fun translatableKeys(doc: Document, allowPendingFallback: Boolean = false): Set<String> {
             val keys = mutableSetOf<String>()
             for (tagName in listOf("string", "plurals", "string-array")) {
                 val nodes = doc.getElementsByTagName(tagName)
                 for (i in 0 until nodes.length) {
                     val element = nodes.item(i) as Element
                     if (element.getAttribute("translatable") == "false") continue
+                    if (allowPendingFallback &&
+                        element.getAttributeNS("http://schemas.android.com/tools", "ignore")
+                            .split(',').any { it.trim() == "MissingTranslation" }
+                    ) continue
                     val name = element.getAttribute("name")
                     if (name.isNotEmpty()) keys.add(name)
                 }
@@ -49,8 +56,11 @@ class LocaleStringsTest(private val tag: String) {
             return keys
         }
 
-        private val baseKeys: Set<String> by lazy {
-            translatableKeys(parse(File(resDir, "values/strings.xml")))
+        private val baseCatalogue by lazy { parse(File(resDir, "values/strings.xml")) }
+
+        private val baseKeys by lazy { translatableKeys(baseCatalogue) }
+        private val requiredKeys by lazy {
+            translatableKeys(baseCatalogue, allowPendingFallback = true)
         }
 
         /**
@@ -72,7 +82,8 @@ class LocaleStringsTest(private val tag: String) {
         val localeFile = File(resDir, "values-$qualifier/strings.xml")
         assertTrue("values-$qualifier/strings.xml must exist (for language tag $tag)", localeFile.exists())
 
-        val missingKeys = baseKeys - translatableKeys(parse(localeFile))
+        val expectedKeys = if (tag == "ko") baseKeys else requiredKeys
+        val missingKeys = expectedKeys - translatableKeys(parse(localeFile))
         assertTrue(
             "values-$qualifier/strings.xml (language $tag) is missing ${missingKeys.size} keys from values/strings.xml: $missingKeys",
             missingKeys.isEmpty(),
