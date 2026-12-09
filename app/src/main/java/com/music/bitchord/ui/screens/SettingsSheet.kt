@@ -530,11 +530,13 @@ fun SettingsScreen(
                         onClick = onSources,
                     )
                 }
-                row("App-local proxy", "proxy", "socks5", "http", "wireguard") {
+                val proxyTitle = stringResource(R.string.fourpril_proxy_settings_title)
+                val proxySubtitle = stringResource(R.string.fourpril_proxy_settings_subtitle)
+                row(proxyTitle, proxySubtitle, "proxy", "wireguard") {
                     SettingsRow(
                         icon = Icons.Rounded.Wifi,
-                        title = "App-local proxy",
-                        subtitle = "HTTP / SOCKS5 (restart required)",
+                        title = proxyTitle,
+                        subtitle = proxySubtitle,
                         onClick = {
                             context.startActivity(
                                 Intent(context, com.music.bitchord.proxy.AppProxySettingsActivity::class.java),

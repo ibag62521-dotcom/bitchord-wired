@@ -11,7 +11,9 @@
     <string name="fourpril_proxy_restart_title">WireGuard 설정 완료</string>
     <string name="fourpril_proxy_restart_message">프록시 적용을 위해 앱을 재시작합니다.</string>
     <string name="fourpril_proxy_restart_confirm">알겠습니다</string>
-    <string name="fourpril_proxy_settings_title">프록시 설정</string>
+    <string name="fourpril_proxy_settings_title">WireGuard 설정</string>
+    <string name="fourpril_proxy_settings_subtitle">BitChord 앱 내부 WireGuard</string>
+    <string name="fourpril_proxy_import_conf">.conf 가져오기</string>
     <string name="fourpril_proxy_off">꺼짐</string>
     <string name="fourpril_proxy_wireguard">WireGuard 프록시 사용</string>
     <string name="fourpril_proxy_apply_button">적용</string>

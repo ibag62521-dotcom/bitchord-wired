@@ -11,7 +11,9 @@
     <string name="fourpril_proxy_restart_title">WireGuard profile saved</string>
     <string name="fourpril_proxy_restart_message">BitChord will restart to apply the proxy settings.</string>
     <string name="fourpril_proxy_restart_confirm">OK</string>
-    <string name="fourpril_proxy_settings_title">Proxy</string>
+    <string name="fourpril_proxy_settings_title">WireGuard settings</string>
+    <string name="fourpril_proxy_settings_subtitle">App-local WireGuard</string>
+    <string name="fourpril_proxy_import_conf">Import .conf</string>
     <string name="fourpril_proxy_off">Off</string>
     <string name="fourpril_proxy_wireguard">Use WireGuard proxy</string>
     <string name="fourpril_proxy_apply_button">Apply</string>
