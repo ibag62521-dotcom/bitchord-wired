@@ -51,4 +51,6 @@
     <string name="fourpril_proxy_connect">연결</string>
     <string name="fourpril_proxy_disconnect">연결 해제</string>
     <string name="fourpril_proxy_save_failed">프록시 설정을 저장하지 못했습니다.</string>
+    <string name="fourpril_link_update_title">앱 업데이트</string>
+    <string name="fourpril_link_update_subtitle">현재 버전 %1$s · 비공개 GitHub 릴리스 열기</string>
 </resources>

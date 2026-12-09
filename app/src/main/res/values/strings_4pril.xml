@@ -51,4 +51,6 @@
     <string name="fourpril_proxy_connect">Connect</string>
     <string name="fourpril_proxy_disconnect">Disconnect</string>
     <string name="fourpril_proxy_save_failed">Could not save proxy settings.</string>
+    <string name="fourpril_link_update_title">App updates</string>
+    <string name="fourpril_link_update_subtitle">Current version %1$s · Open private GitHub releases</string>
 </resources>

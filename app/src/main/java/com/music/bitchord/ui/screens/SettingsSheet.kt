@@ -8,6 +8,9 @@ import android.content.Intent
 import android.media.AudioFormat
 import android.media.audiofx.AudioEffect
 import android.net.Uri
+import com.music.bitchord.BuildConfig
+import com.music.bitchord.data.AppUpdateChecker
+import androidx.compose.ui.platform.LocalUriHandler
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -1801,20 +1804,35 @@ fun SettingsScreen(
                     onClick = { AppSettings.setShowListenTogetherButton(!listenTogetherButton) },
                 )
             }
-            val ignoreUpdatesTitle = stringResource(R.string.fourpril_ignore_update_notifications)
-            row(ignoreUpdatesTitle, "updates", "notification", "업데이트", "알림") {
-                SettingsRow(
-                    icon = SfIcons.VisibilityOff,
-                    title = ignoreUpdatesTitle,
-                    subtitle = stringResource(R.string.fourpril_ignore_update_notifications_subtitle),
-                    trailing = {
-                        IosSwitch(
-                            checked = ignoreUpdateNotifications,
-                            onCheckedChange = AppSettings::setIgnoreUpdateNotifications,
-                        )
-                    },
-                    onClick = { AppSettings.setIgnoreUpdateNotifications(!ignoreUpdateNotifications) },
-                )
+            val privateRelease = AppUpdateChecker.privateReleaseUrl
+            if (privateRelease != null) {
+                val updateTitle = stringResource(R.string.fourpril_link_update_title)
+                val updateSubtitle = stringResource(R.string.fourpril_link_update_subtitle, BuildConfig.VERSION_NAME)
+                val uriHandler = LocalUriHandler.current
+                row(updateTitle, updateSubtitle, "updates", "apk", "업데이트") {
+                    SettingsRow(
+                        icon = SfIcons.Download,
+                        title = updateTitle,
+                        subtitle = updateSubtitle,
+                        onClick = { uriHandler.openUri(privateRelease) },
+                    )
+                }
+            } else {
+                val ignoreUpdatesTitle = stringResource(R.string.fourpril_ignore_update_notifications)
+                row(ignoreUpdatesTitle, "updates", "notification", "업데이트", "알림") {
+                    SettingsRow(
+                        icon = SfIcons.VisibilityOff,
+                        title = ignoreUpdatesTitle,
+                        subtitle = stringResource(R.string.fourpril_ignore_update_notifications_subtitle),
+                        trailing = {
+                            IosSwitch(
+                                checked = ignoreUpdateNotifications,
+                                onCheckedChange = AppSettings::setIgnoreUpdateNotifications,
+                            )
+                        },
+                        onClick = { AppSettings.setIgnoreUpdateNotifications(!ignoreUpdateNotifications) },
+                    )
+                }
             }
             val hideStatusBarTitle = stringResource(R.string.hide_status_bar_in_player)
             row(hideStatusBarTitle, "status bar", "immersive", "fullscreen", "player") {

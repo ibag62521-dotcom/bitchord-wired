@@ -144,12 +144,18 @@ android {
         create("dev") {
             dimension = "env"
             applicationId = "com.dev.bitchord"
+            providers.environmentVariable("BITCHORD_LINK_RELEASE_RUN").orNull?.let { run ->
+                val releaseRun = run.toInt()
+                require(releaseRun in 1..100_000) { "Invalid Bitchord Link release run number" }
+                versionCode = 1_000_000 + releaseRun
+                versionName = "${rootProject.extra["bitchordVersionName"]}.$releaseRun"
+            }
             val linkAppName = "Bitchord Link"
             manifestPlaceholders["launcherLabel"] = linkAppName
             resValue("string", "app_name", linkAppName)
-            buildConfigField("String", "UPDATE_APK_PREFIX", "\"BitChord-4pril-\"")
-            buildConfigField("String", "UPDATE_REPOSITORY", "\"04pril/BitChord-Android\"")
-            buildConfigField("String", "UPDATE_TAG_PREFIX", "\"4pril-android-v\"")
+            buildConfigField("String", "UPDATE_APK_PREFIX", "\"Bitchord-Link-\"")
+            buildConfigField("String", "UPDATE_REPOSITORY", "\"ibag62521-dotcom/bitchord-wired\"")
+            buildConfigField("String", "UPDATE_TAG_PREFIX", "\"bitchord-link-v\"")
         }
         create("prod") {
             dimension = "env"

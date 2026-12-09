@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      publish_link_update:
+        description: Build and publish a signed Bitchord Link update on private main
+        type: boolean
+        default: false
       publish_prerelease:
         description: Publish a signed prerelease from the selected main commit
         type: boolean
@@ -17,9 +21,23 @@ permissions:
 
 jobs:
   android-test-apk:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || github.repository == 'ibag62521-dotcom/bitchord-wired'
+    if: >-
+      github.event_name != 'push' || github.ref != 'refs/heads/main' ||
+      (github.repository == 'ibag62521-dotcom/bitchord-wired' &&
+       contains(github.event.head_commit.message, '[private-apk]'))
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    concurrency:
+      group: 4pril-android-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      PUBLISH_LINK_UPDATE: >-
+        ${{ github.ref == 'refs/heads/main' &&
+            github.repository == 'ibag62521-dotcom/bitchord-wired' &&
+            github.event.repository.private &&
+            (inputs.publish_link_update || (github.event_name == 'push' &&
+            contains(github.event.head_commit.message, '[private-apk]'))) }}
+      BITCHORD_LINK_SIGNER_SHA256: b15752f531b0708750f2d3c32113cf6838e9abf45909c3ec65a89504c910d3de
     steps:
       - name: Require the fork's main branch for prerelease publication
         if: inputs.publish_prerelease
@@ -78,6 +96,37 @@ jobs:
           mkdir -p app/src/main/assets/wireguard/licenses
           cp wireguard-source/LICENSE wireguard-source/NOTICE app/src/main/assets/wireguard/licenses/
           cp -a wireguard-source/native/wireguard/licenses/. app/src/main/assets/wireguard/licenses/
+      - name: Load the persistent Bitchord Link signing key
+        if: env.PUBLISH_LINK_UPDATE == 'true'
+        env:
+          BITCHORD_LINK_SIGNING: ${{ secrets.BITCHORD_LINK_SIGNING }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BITCHORD_LINK_SIGNING" ]; then
+            echo '::error::Add BITCHORD_LINK_SIGNING before building a Bitchord Link update.'
+            exit 1
+          fi
+          umask 077
+          {
+            IFS= read -r BITCHORD_LINK_KEY_PASSWORD
+            IFS= read -r signing_p12
+          } <<< "$BITCHORD_LINK_SIGNING"
+          [[ "$BITCHORD_LINK_KEY_PASSWORD" =~ ^[a-f0-9]{48}$ ]]
+          [[ -n "$signing_p12" ]]
+          echo "::add-mask::$BITCHORD_LINK_KEY_PASSWORD"
+          echo "::add-mask::$signing_p12"
+          export BITCHORD_LINK_KEY_PASSWORD
+          key_file="$RUNNER_TEMP/bitchord-link.p12"
+          printf '%s' "$signing_p12" | base64 --decode > "$key_file"
+          actual="$(keytool -exportcert -alias bitchord-link -keystore "$key_file" \
+            -storepass:env BITCHORD_LINK_KEY_PASSWORD | sha256sum | cut -d' ' -f1)"
+          if [ "$actual" != "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            echo '::error::The signing certificate does not match the Bitchord Link update key.'
+            exit 1
+          fi
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=bitchord-link\nkeyPassword=%s\n' \
+            "$key_file" "$BITCHORD_LINK_KEY_PASSWORD" "$BITCHORD_LINK_KEY_PASSWORD" > keystore.properties
+          printf 'BITCHORD_LINK_RELEASE_RUN=%s\n' "$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Load the fork's persistent signing key
         if: inputs.publish_prerelease
         env:
@@ -127,13 +176,8 @@ jobs:
           path: distribution/*
           if-no-files-found: error
           retention-days: 30
-      - name: Attach the Galaxy S24+ APK to a private test release
-        if: >-
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          github.repository == 'ibag62521-dotcom/bitchord-wired' &&
-          github.event.repository.private &&
-          contains(github.event.head_commit.message, '[private-apk]')
+      - name: Publish the signed Bitchord Link update
+        if: env.PUBLISH_LINK_UPDATE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -143,17 +187,24 @@ jobs:
           test -s "$apk"
           aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
           test -x "$aapt"
-          "$aapt" dump badging "$apk" > "$RUNNER_TEMP/bitchord-link-badging.txt"
-          grep -Fx "application-label:'Bitchord Link'" "$RUNNER_TEMP/bitchord-link-badging.txt"
+          tools_dir="$(dirname "$aapt")"
+          signer="$("$tools_dir/apksigner" verify --print-certs "$apk" | \
+            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          test "$signer" = "$BITCHORD_LINK_SIGNER_SHA256"
+          badging="$("$aapt" dump badging "$apk")"
+          expected_code="$((1000000 + GITHUB_RUN_NUMBER))"
+          version="$(sed -n "s/^package: name='com.dev.bitchord' versionCode='$expected_code' versionName='\([0-9.]*\)'.*/\1/p" <<< "$badging")"
+          test -n "$version"
+          grep -Fx "application-label:'Bitchord Link'" <<< "$badging"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/bit-chord-apk-entries.txt"
           grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"
           mkdir -p private-download
           cp "$apk" private-download/Bitchord-Link-arm64-v8a.apk
           (cd private-download && sha256sum Bitchord-Link-arm64-v8a.apk > SHA256SUMS.txt)
-          gh release create "bitchord-wired-apk-$GITHUB_RUN_NUMBER" private-download/* \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Bitchord Link Android test APK #$GITHUB_RUN_NUMBER" \
-            --notes "ARM64 optimized development APK with the embedded WireGuard engine and matching settings switches and the Network and proxy menu below Direct stream from source. Signed with the build runner's Android debug key."
+          gh release create "bitchord-link-v$version" private-download/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Bitchord Link $version" \
+            --notes "Signed ARM64 update with embedded WireGuard. Install over a previous Bitchord Link version signed with the permanent key. Older test APKs signed with a runner debug key require a one-time reinstall."
       # Each successful feature-branch build creates a clearly labeled pre-release
       # with installable APK assets, so testers need no Morphe patcher or Actions ZIP.
       - name: Publish installable Android test APK to Releases

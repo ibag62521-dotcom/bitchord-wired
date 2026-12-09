@@ -45,6 +45,11 @@ object AppUpdateChecker {
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/${BuildConfig.UPDATE_REPOSITORY}/releases/latest"
 
+    val privateReleaseUrl: String?
+        get() = if (BuildConfig.FLAVOR == "dev") {
+            "https://github.com/${BuildConfig.UPDATE_REPOSITORY}/releases/latest"
+        } else null
+
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _available = MutableStateFlow<UpdateInfo?>(null)
@@ -66,6 +71,7 @@ object AppUpdateChecker {
     private var downloadCancelled = false
 
     suspend fun check() = withContext(Dispatchers.IO) {
+        if (privateReleaseUrl != null) return@withContext
         runCatching {
             val request = Request.Builder().url(LATEST_RELEASE_URL).build()
             val body = Http.client.newCall(request).execute().use { response ->
