@@ -49,7 +49,8 @@ object AppWireGuard {
         check(wasInitialized.compareAndSet(false, true)) { "WireGuard startup is process-latched" }
         if (selection.kind != AppProxyKind.WIREGUARD_LOCAL) return Startup(selection)
         return try {
-            val profile = WireGuardProfileStore.load(context)
+            val importedProfile = WireGuardProfileStore.load(context)
+            val profile = WireGuardPerformance.read(context).applyTo(importedProfile)
             val randomBytes = ByteArray(32)
             SecureRandom().nextBytes(randomBytes)
             val password = try {
