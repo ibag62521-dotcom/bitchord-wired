@@ -43,7 +43,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
-    private const val LOSSLESS_PROBE_TIMEOUT_MS = 1_500L
+    private const val PLAYBACK_PROBE_TIMEOUT_MS = 1_500L
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -294,7 +294,7 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val request = requestForNow()
         val (source, stream) = bestAcross(
-            rankedAbove(youtube.configId, active), target, request, refine = ::verifyLosslessPlayback,
+            rankedAbove(youtube.configId, active), target, request, refine = ::verifyPlaybackStart,
         )
             ?: return null
         // Says what was found, not what the caller will do with it. This
@@ -309,12 +309,11 @@ object SourceResolver {
         return stream
     }
 
-    private suspend fun verifyLosslessPlayback(source: MusicSource, stream: SourceStream): SourceStream? {
-        if (stream.format.isLossless != true) return stream
-        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, LOSSLESS_PROBE_TIMEOUT_MS) != null) {
+    private suspend fun verifyPlaybackStart(source: MusicSource, stream: SourceStream): SourceStream? {
+        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_TIMEOUT_MS) != null) {
             return stream
         }
-        TrackLog.w(TAG, "${source.displayName}: lossless stream did not open within the playback probe budget")
+        TrackLog.w(TAG, "${source.displayName}: stream did not pass the playback-start probe")
         return null
     }
 
@@ -464,7 +463,7 @@ object SourceResolver {
         val quick = rankedAbove(youtube.configId, active).filter { it.kind.worthPrefetching }
         if (quick.isEmpty()) return null
         val (source, stream) = bestAcross(
-            quick, target, requestForNow(), refine = ::verifyLosslessPlayback,
+            quick, target, requestForNow(), refine = ::verifyPlaybackStart,
         ) ?: return null
         TrackLog.d(
             TAG,
@@ -570,7 +569,7 @@ object SourceResolver {
             requireSharedArtist = true,
             driftSec = upgradeSlackSec(),
             refine = { candidate, stream ->
-                if (worthSwapping(stream.format, playing)) verifyLosslessPlayback(candidate, stream) else stream
+                if (worthSwapping(stream.format, playing)) verifyPlaybackStart(candidate, stream) else stream
             },
         ) { candidate, stream ->
             worthSwapping(stream.format, playing).also { worth ->
