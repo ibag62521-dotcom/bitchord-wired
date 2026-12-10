@@ -13,13 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Check emulator acceleration
+      - name: Enable KVM on the runner
         shell: bash
         run: |
           set -euo pipefail
           test -c /dev/kvm
           sudo chmod 0666 /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -accel-check
 
       - name: Boot an Android virtual device and check networking
         shell: bash
@@ -28,7 +27,8 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           adb="$ANDROID_HOME/platform-tools/adb"
           image='system-images;android-35;google_apis;x86_64'
-          "$sdk/sdkmanager" --install "$image"
+          "$sdk/sdkmanager" --install emulator "$image"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
           printf 'no\n' | "$sdk/avdmanager" create avd --force -n bitchord-benchmark -k "$image"
           "$ANDROID_HOME/emulator/emulator" -avd bitchord-benchmark -no-window -no-audio \
             -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/emulator.log" 2>&1 &
