@@ -65,8 +65,8 @@ import kotlin.math.roundToInt
  *
  * The audio is untouched — it stays in [com.music.bitchord.playback.PlaybackService]
  * with everything that runs on it (the cache, the EQ, crossfade, Listen
- * Together) — and stays the clock. The picture follows it: its rate nudged a
- * few percent for small drift, a seek for a large one. It streams only while a
+ * Together) — and stays the clock. The picture adjusts its rate to follow the
+ * audio, with one catch-up seek if it falls far behind. It streams only while a
  * surface wants it, so a music video playing with the screen off or the player
  * shut costs no more data than the song.
  *
@@ -79,13 +79,12 @@ object MusicVideoEngine {
 
     private const val TAG = "MusicVideo"
 
-    /** Past this the picture jumps to the audio; under it, its rate is nudged. */
-    private const val SEEK_DRIFT_MS = 450L
+    private const val CATCH_UP_LAG_MS = 900L
+    private const val CAUGHT_UP_DRIFT_MS = 250L
+    private const val CATCH_UP_LEAD_MS = 150L
     private const val IGNORE_DRIFT_MS = 25L
+    private const val PAUSED_FRAME_TOLERANCE_MS = 40L
     private const val SYNC_EVERY_MS = 250L
-
-    /** No second seek inside this, while the first is still landing. */
-    private const val SEEK_COOLDOWN_MS = 1_500L
 
     /** How long the picture outlives its last surface: a rotation, a sheet reopened. */
     private const val RELEASE_GRACE_MS = 4_000L
@@ -112,12 +111,9 @@ object MusicVideoEngine {
     private var loadJob: Job? = null
     private var syncJob: Job? = null
     private var releaseJob: Job? = null
-    private var lastSeekAt = 0L
-    private var seekStartedAt = 0L
     private var bufferingSinceMs: Long? = null
-
-    /** How far ahead of the audio a seek is aimed: what the last one took to land. */
-    private var seekLeadMs = 250L
+    private var catchUpAttempted = false
+    private var pausedSeekPositionMs: Long? = null
 
     /** Resolved streams by video: the stream, the height it was asked at, and when. */
     private val streams = LinkedHashMap<String, Triple<InnerTubeXResolver.VideoStream, Int, Long>>()
@@ -198,9 +194,9 @@ object MusicVideoEngine {
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
-            // A seek on the audio: follow it at once rather than on the next tick.
-            lastSeekAt = 0L
-            sync()
+            val audioSeek = reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            sync(audioSeek = audioSeek)
         }
     }
 
@@ -240,11 +236,6 @@ object MusicVideoEngine {
                     val durationMs = SystemClock.elapsedRealtime() - startedAt
                     logVideoTiming("buffering ended durationMs=$durationMs")
                 }
-            }
-            if (playbackState == Player.STATE_READY && seekStartedAt > 0L) {
-                val took = System.currentTimeMillis() - seekStartedAt
-                seekLeadMs = ((seekLeadMs + took) / 2).coerceIn(0L, 1_500L)
-                seekStartedAt = 0L
             }
         }
 
@@ -466,11 +457,9 @@ object MusicVideoEngine {
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
             loadedProfile = stream.profileId
             val start = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
-            exo.setMediaSource(source, start + seekLeadMs)
+            exo.setMediaSource(source, start)
             exo.playWhenReady = controller?.isPlaying == true
             exo.prepare()
-            lastSeekAt = System.currentTimeMillis()
-            seekStartedAt = lastSeekAt
             startSync()
         }
     }
@@ -492,6 +481,8 @@ object MusicVideoEngine {
         loadedId = null
         loadedProfile = null
         bufferingSinceMs = null
+        catchUpAttempted = false
+        pausedSeekPositionMs = null
         _shownVideoId.value = null
         _frameOn.value = null
         _quality.value = _quality.value.copy(heights = emptyList(), activeHeight = null)
@@ -512,40 +503,51 @@ object MusicVideoEngine {
         }
     }
 
-    /** Holds the picture to the audio: same play state, same rate, the same moment. */
-    private fun sync() {
+    /** Holds the picture to the audio without repeatedly discarding buffered video. */
+    private fun sync(audioSeek: Boolean = false) {
         val audio = controller ?: return
         val exo = player ?: return
-        if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) return
+        val id = loadedId ?: return
+        val state = exo.playbackState
+        if (state == Player.STATE_IDLE || (state == Player.STATE_ENDED && !audioSeek)) return
+        if (audioSeek && audio.currentMediaItem?.toSong()?.videoId != id) return
         val speed = audio.playbackParameters.speed
         val audioPos = audio.currentPosition
-        val now = System.currentTimeMillis()
-        if (!audio.isPlaying) {
-            exo.playWhenReady = false
-            setSpeed(exo, speed)
-            // Paused: the exact frame, so a scrub shows where it lands.
-            if (abs(exo.currentPosition - audioPos) > 40L && now - lastSeekAt > 120L) {
-                seek(exo, audioPos, reason = "paused")
-            }
-            return
-        }
-        exo.playWhenReady = true
-        if (exo.playbackState == Player.STATE_BUFFERING) return
         val drift = exo.currentPosition - audioPos
-        if (abs(drift) > SEEK_DRIFT_MS) {
-            if (now - lastSeekAt > SEEK_COOLDOWN_MS) {
-                seek(exo, audioPos + seekLeadMs, reason = "drift")
+        val playing = audio.isPlaying
+
+        exo.playWhenReady = playing
+        if (audioSeek || !playing) {
+            setSpeed(exo, speed)
+            if (audioSeek) catchUpAttempted = false
+            // A paused position needs a single frame request, even if decoding it takes time.
+            if (abs(drift) > PAUSED_FRAME_TOLERANCE_MS && (audioSeek || pausedSeekPositionMs != audioPos)) {
+                if (audioSeek || state == Player.STATE_READY) {
+                    pausedSeekPositionMs = audioPos.takeUnless { playing }
+                    seek(exo, audioPos, reason = if (audioSeek) "audio_seek" else "paused")
+                }
             }
             return
         }
-        // Catch up (or wait) over about a second, rather than jumping.
+
+        pausedSeekPositionMs = null
+        if (state != Player.STATE_READY) return
+        // Rearm only after convergence. A slow seek must not trigger a second one
+        // while the audio is still moving ahead of the video.
+        if (abs(drift) <= CAUGHT_UP_DRIFT_MS) catchUpAttempted = false
+        if (drift < -CATCH_UP_LAG_MS && !catchUpAttempted) {
+            catchUpAttempted = true
+            setSpeed(exo, speed)
+            seek(exo, audioPos + CATCH_UP_LEAD_MS, reason = "catch_up")
+            return
+        }
+
+        // Let an ahead-of-audio video slow down without seeking backward.
         val nudge = if (abs(drift) > IGNORE_DRIFT_MS) (-drift / 1000f).coerceIn(-0.1f, 0.1f) else 0f
         setSpeed(exo, speed * (1f + nudge))
     }
 
     private fun seek(exo: ExoPlayer, positionMs: Long, reason: String) {
-        lastSeekAt = System.currentTimeMillis()
-        seekStartedAt = lastSeekAt
         val targetMs = positionMs.coerceAtLeast(0L)
         logVideoTiming("seek reason=$reason targetMs=$targetMs")
         exo.seekTo(targetMs)
