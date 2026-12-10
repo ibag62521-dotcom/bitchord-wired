@@ -5,6 +5,7 @@ import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.NerdStats
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -12,6 +13,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -404,18 +409,21 @@ object StreamResolver {
      * single largest producer of lines in the log, and every one of them was
      * previously filed against whatever happened to be playing while the walk
      * ran, which for read-ahead is the track before this one.
-     */    private suspend fun coalescedResolve(videoId: String, prepareOpening: Boolean): Stream {
-        inFlight[videoId]?.let { return it.await() }
+     */
+    private suspend fun coalescedResolve(videoId: String, prepareOpening: Boolean): Stream {
+        inFlight[videoId]?.let { return it.await(prepareOpening) }
         // Started lazily so that losing the race below costs nothing: the walk
         // that gets discarded has not run a line, so cancelling it fires no
         // requests and leaves no half-finished deferred behind.
-        val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId, prepareOpening)
+        val foreground = CompletableDeferred<Unit>()
+        val task = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
+            resolveUncached(videoId, foreground)
         }
+        val walk = ResolveWalk(foreground, task)
         val running = inFlight.putIfAbsent(videoId, walk)
         if (running != null) {
-            walk.cancel()
-            return running.await()
+            task.cancel()
+            return running.await(prepareOpening)
         }
         // Unregistered by the walk's own completion rather than by the awaiter,
         // which is the difference between coalescing and only appearing to.
@@ -431,32 +439,28 @@ object StreamResolver {
         // resolves for one track, 4472ms and 4620ms, 2.8s of them concurrent,
         // each paying for the other's round trips. The doc comment above
         // promised one walk per videoId and the finally guaranteed the opposite.
-        walk.invokeOnCompletion { inFlight.remove(videoId, walk) }
-        walk.start()
-        return walk.await()
+        task.invokeOnCompletion { inFlight.remove(videoId, walk) }
+        return walk.await(prepareOpening)
     }
 
-    private val inFlight = ConcurrentHashMap<String, Deferred<Stream>>()
+    private class ResolveWalk(
+        private val foreground: CompletableDeferred<Unit>,
+        private val task: Deferred<Stream>,
+    ) {
+        suspend fun await(playback: Boolean): Stream {
+            if (playback) foreground.complete(Unit)
+            return task.await()
+        }
+    }
+
+    private val inFlight = ConcurrentHashMap<String, ResolveWalk>()
 
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private suspend fun resolveUncached(videoId: String, prepareOpening: Boolean): Stream {
+    private suspend fun resolveUncached(videoId: String, foreground: Deferred<Unit>): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") {
-                innerTubeXStreamAllowingUploads(videoId, prepareOpening = prepareOpening)
-            }
-                ?.let { found ->
-                    // A live broadcast's adaptive URL is one window of a stream
-                    // that keeps growing: it plays the few seconds that exist
-                    // and then ends. Live is played from its HLS playlist.
-                    if (!isLiveUrl(found.url)) found
-                    else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: found
-                }
-                ?: run {
-                    TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
-                    timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
-                }
+            resolveWithEarlyFallback(videoId, foreground)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LinkageError) {
@@ -506,6 +510,85 @@ object StreamResolver {
         return stream
     }
 
+    private const val FOREGROUND_FALLBACK_DELAY_MS = 1_250L
+
+    private data class ExtractedBackup(val stream: Stream, val hasOpeningBytes: Boolean)
+
+    /**
+     * The ordinary path gets a head start. Only a playback caller, or a finished
+     * primary, can start the backup; read-ahead alone keeps the serial path.
+     * A losing network call may still be unwinding, so these jobs share the
+     * resolver scope and are explicitly cancelled without joining them.
+     */
+    private suspend fun resolveWithEarlyFallback(videoId: String, foreground: Deferred<Unit>): Stream {
+        val context = TrackLog.about(videoId)
+        val firstRefusal = CompletableDeferred<Unit>()
+        val preferred = resolverScope.async(context) {
+            resultOrCancellation {
+                val found = timed("$videoId InnerTubeX") {
+                    innerTubeXStreamAllowingUploads(
+                        videoId,
+                        prepareOpening = { foreground.isCompleted },
+                        reportRefusal = { firstRefusal.complete(Unit) },
+                    )
+                }
+                if (found == null || !isLiveUrl(found.url)) found
+                else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: found
+            }
+        }
+        val startBackup = resolverScope.async(context) {
+            foreground.await()
+            withTimeoutOrNull(FOREGROUND_FALLBACK_DELAY_MS) { firstRefusal.await() }
+        }
+        val backup = resolverScope.async(context, start = CoroutineStart.LAZY) {
+            resultOrCancellation {
+                val stream = timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
+                val openingReady = foreground.isCompleted && timed("$videoId NewPipe opening range") {
+                    StartupAudioRange.verify(videoId, stream.url, mediaHeadersFor(stream.url))
+                }
+                ExtractedBackup(stream, openingReady)
+            }
+        }
+
+        return try {
+            select {
+                preferred.onAwait { result -> result.getOrNull() ?: backup.await().getOrThrow().stream }
+                startBackup.onAwait {
+                    TrackLog.d(TAG, "TIMING $videoId starting backup while InnerTubeX is pending")
+                    backup.start()
+                    select {
+                        preferred.onAwait { result -> result.getOrNull() ?: backup.await().getOrThrow().stream }
+                        backup.onAwait { result ->
+                            val candidate = result.getOrNull()
+                            if (candidate != null && candidate.hasOpeningBytes) {
+                                TrackLog.d(TAG, "TIMING $videoId backup served the opening range first")
+                                candidate.stream
+                            } else {
+                                // A URL alone does not win a race against a stream
+                                // that served bytes. Keep it as the last fallback.
+                                preferred.await().getOrNull() ?: result.getOrThrow().stream
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            startBackup.cancel()
+            preferred.cancel()
+            backup.cancel()
+        }
+    }
+
+    private inline fun <T> resultOrCancellation(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    } catch (e: LinkageError) {
+        Result.failure(e)
+    }
+
     /**
      * A probed stream from [InnerTubeXResolver], or null to fall through to extraction.
      *
@@ -519,7 +602,8 @@ object StreamResolver {
         uploaded: Boolean = false,
         escalateToUpload: Boolean = true,
         playRefusedUpload: Boolean = false,
-        prepareOpening: Boolean = false,
+        prepareOpening: () -> Boolean = { false },
+        reportRefusal: () -> Unit = {},
     ): Stream? {
         val skip = mutableSetOf<String>()
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
@@ -531,9 +615,12 @@ object StreamResolver {
                 TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
                 return null
             } ?: return null
+            currentCoroutineContext().ensureActive()
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") {
-                probe(found.url, openingFor = videoId.takeIf { prepareOpening && attempt == 0 })
+                probe(found.url, openingFor = videoId.takeIf { prepareOpening() && attempt == 0 })
             }
+            currentCoroutineContext().ensureActive()
+            if (verdict == Probe.REFUSED) reportRefusal()
             if (verdict == Probe.OK) {
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
                 return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
@@ -591,7 +678,8 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
-        prepareOpening: Boolean = false,
+        prepareOpening: () -> Boolean = { false },
+        reportRefusal: () -> Unit = {},
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
@@ -600,7 +688,13 @@ object StreamResolver {
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
             return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
         }
-        return innerTubeXStream(videoId, maxKbps, requireM4a, prepareOpening = prepareOpening)
+        return innerTubeXStream(
+            videoId,
+            maxKbps,
+            requireM4a,
+            prepareOpening = prepareOpening,
+            reportRefusal = reportRefusal,
+        )
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
