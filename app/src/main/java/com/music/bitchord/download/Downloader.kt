@@ -16,6 +16,7 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -264,6 +265,7 @@ object Downloader {
         url: String,
         headers: Map<String, String>,
         statedCodec: String? = null,
+        timeoutMs: Long? = null,
     ): Probe? = withContext(Dispatchers.IO) {
         runCatching {
             val request = Request.Builder().url(url)
@@ -273,7 +275,9 @@ object Downloader {
             // Awaited rather than executed: this runs inside the download
             // lookup's race, which has a deadline to keep, and a blocking call
             // would hold that race open past it on a server that stalled.
-            Http.client.newCall(request).awaitResponse().use { response ->
+            val call = Http.client.newCall(request)
+            timeoutMs?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
+            call.awaitResponse().use { response ->
                 if (response.code !in 200..299) {
                     Log.w(TAG, "probe refused (HTTP ${response.code})")
                     return@use null
