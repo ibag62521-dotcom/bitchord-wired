@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="proxy_performance_title">Proxy performance</string>
+    <string name="proxy_performance_mtu">Tunnel MTU</string>
+    <string name="proxy_performance_mtu_detail">Try 1380 or 1360 if large downloads stall. Compare speeds before and after changing the MTU.</string>
+    <string name="proxy_performance_mtu_value">%1$d bytes</string>
+    <string name="proxy_performance_dns">Tunnel DNS</string>
+    <string name="proxy_performance_dns_detail">Changes how hostnames are looked up through WireGuard. The chosen DNS servers must be reachable within the imported profile’s routes.</string>
+    <string name="proxy_performance_keepalive">Keep connection active</string>
+    <string name="proxy_performance_keepalive_detail">Send a keepalive every 25 seconds if the tunnel takes time to reconnect after being idle.</string>
+    <string name="proxy_performance_keepalive_25">Every 25 seconds</string>
+    <string name="proxy_performance_profile">Use imported profile</string>
+    <string name="proxy_performance_cloudflare">Cloudflare (1.1.1.1)</string>
+    <string name="proxy_performance_google">Google (8.8.8.8)</string>
+    <string name="proxy_performance_measure">Measure proxy speed</string>
+    <string name="proxy_performance_measure_detail">Downloads up to 2 MiB from Cloudflare through the active tunnel.</string>
+    <string name="proxy_performance_measuring">Measuring through WireGuard…</string>
+    <string name="proxy_performance_measure_failed">Could not measure the active tunnel. Try again.</string>
+    <string name="proxy_performance_result">HTTP response %1$d ms · Download %2$.1f Mbps</string>
+    <string name="proxy_performance_save_failed">Could not apply this setting. Check whether the imported profile supports the selected option.</string>
+</resources>
