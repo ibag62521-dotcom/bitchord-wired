@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,12 +64,40 @@ import com.music.bitchord.ui.theme.BitChordTheme
 import com.music.bitchord.ui.theme.SystemBarIcons
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 
 private enum class ConnectionTest { UNTESTED, RUNNING, PASSED, FAILED }
+
+private enum class PerformanceField(val title: Int, val detail: Int, val values: List<Int>) {
+    MTU(R.string.proxy_performance_mtu, R.string.proxy_performance_mtu_detail, WireGuardPerformance.MTU_OPTIONS),
+    DNS(R.string.proxy_performance_dns, R.string.proxy_performance_dns_detail, TunnelDns.entries.indices.toList()),
+    KEEPALIVE(R.string.proxy_performance_keepalive, R.string.proxy_performance_keepalive_detail, listOf(0, 1));
+
+    fun selected(options: WireGuardPerformance): Int = when (this) {
+        MTU -> options.mtu
+        DNS -> options.dns.ordinal
+        KEEPALIVE -> if (options.keepalive) 1 else 0
+    }
+
+    fun update(options: WireGuardPerformance, value: Int): WireGuardPerformance = when (this) {
+        MTU -> options.copy(mtu = value)
+        DNS -> options.copy(dns = TunnelDns.entries[value])
+        KEEPALIVE -> options.copy(keepalive = value == 1)
+    }
+
+    @Composable
+    fun label(value: Int): String = when {
+        value == 0 -> stringResource(R.string.proxy_performance_profile)
+        this == MTU -> stringResource(R.string.proxy_performance_mtu_value, value)
+        this == KEEPALIVE -> stringResource(R.string.proxy_performance_keepalive_25)
+        TunnelDns.entries[value] == TunnelDns.CLOUDFLARE -> stringResource(R.string.proxy_performance_cloudflare)
+        else -> stringResource(R.string.proxy_performance_google)
+    }
+}
 
 class AppProxySettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,10 +145,17 @@ class AppProxySettingsActivity : AppCompatActivity() {
         var restartForMode by remember { mutableStateOf<Boolean?>(null) }
         var saveFailed by remember { mutableStateOf(false) }
         var test by remember { mutableStateOf(ConnectionTest.UNTESTED) }
+        val tuning = remember { WireGuardPerformance.read(this) }
+        var editedField by remember { mutableStateOf<PerformanceField?>(null) }
+        var savingTuning by remember { mutableStateOf(false) }
+        var tuningFailed by remember { mutableStateOf(false) }
+        var speedTest by remember { mutableStateOf(ConnectionTest.UNTESTED) }
+        var speedSample by remember { mutableStateOf<ProxySpeedSample?>(null) }
         val scope = rememberCoroutineScope()
         val scroll = rememberScrollState()
         val title = stringResource(R.string.fourpril_proxy_settings_title)
-        val canEdit = !importer.importing && !importer.restartRequired && restartForMode == null
+        val canEdit = !importer.importing && !importer.restartRequired && restartForMode == null &&
+            !savingTuning && speedTest != ConnectionTest.RUNNING
         val green = if (darkTheme) Color(0xFF62DD8B) else Color(0xFF197536)
 
         val changeProxy: (Boolean) -> Unit = { enabled ->
@@ -210,6 +247,46 @@ class AppProxySettingsActivity : AppCompatActivity() {
                         )
                     }
 
+                    SettingsGroup(header = stringResource(R.string.proxy_performance_title)) {
+                        PerformanceField.entries.forEach { field ->
+                            SettingsRow(
+                                title = stringResource(field.title),
+                                subtitle = field.label(field.selected(tuning)),
+                                enabled = canEdit && profileInstalled,
+                                onClick = {
+                                    tuningFailed = false
+                                    editedField = field
+                                },
+                            )
+                            RowDivider()
+                        }
+                        val sample = speedSample
+                        SettingsRow(
+                            icon = SfIcons.ShowChart,
+                            title = stringResource(R.string.proxy_performance_measure),
+                            subtitle = when {
+                                speedTest == ConnectionTest.RUNNING ->
+                                    stringResource(R.string.proxy_performance_measuring)
+                                speedTest == ConnectionTest.FAILED ->
+                                    stringResource(R.string.proxy_performance_measure_failed)
+                                sample != null -> stringResource(
+                                    R.string.proxy_performance_result, sample.responseMs, sample.megabitsPerSecond,
+                                )
+                                else -> stringResource(R.string.proxy_performance_measure_detail)
+                            },
+                            enabled = ready && canEdit && test != ConnectionTest.RUNNING,
+                            onClick = {
+                                speedTest = ConnectionTest.RUNNING
+                                speedSample = null
+                                scope.launch {
+                                    val result = measureWireGuardSpeed()
+                                    speedSample = result
+                                    speedTest = if (result == null) ConnectionTest.FAILED else ConnectionTest.PASSED
+                                }
+                            },
+                        )
+                    }
+
                     val error = importer.error ?: if (saveFailed) {
                         stringResource(R.string.fourpril_proxy_save_failed)
                     } else null
@@ -247,6 +324,35 @@ class AppProxySettingsActivity : AppCompatActivity() {
             }
         }
 
+        editedField?.let { field ->
+            PerformanceDialog(
+                field = field,
+                initial = field.selected(tuning),
+                saving = savingTuning,
+                failed = tuningFailed,
+                onDismiss = { if (!savingTuning) editedField = null },
+                onApply = { value ->
+                    savingTuning = true
+                    tuningFailed = false
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                field.update(tuning, value).save(this@AppProxySettingsActivity)
+                            }
+                            AppProxyRelaunchActivity.restartFrom(this@AppProxySettingsActivity)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            tuningFailed = true
+                        } catch (_: LinkageError) {
+                            tuningFailed = true
+                        } finally {
+                            savingTuning = false
+                        }
+                    }
+                },
+            )
+        }
         WireGuardImportRestartDialog(importer)
         restartForMode?.let { enabled ->
             AlertDialog(
@@ -279,6 +385,53 @@ class AppProxySettingsActivity : AppCompatActivity() {
             )
         }
     }
+}
+
+@Composable
+private fun PerformanceDialog(
+    field: PerformanceField,
+    initial: Int,
+    saving: Boolean,
+    failed: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (Int) -> Unit,
+) {
+    var selected by remember(field, initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(field.title)) },
+        text = {
+            Column {
+                Text(stringResource(field.detail))
+                field.values.forEach { choice ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .selectable(selected = selected == choice, enabled = !saving) { selected = choice }
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        RadioButton(selected = selected == choice, onClick = null, enabled = !saving)
+                        Text(field.label(choice))
+                    }
+                }
+                if (failed) {
+                    Text(
+                        stringResource(R.string.proxy_performance_save_failed),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text(stringResource(android.R.string.cancel)) }
+        },
+        confirmButton = {
+            TextButton(onClick = { onApply(selected) }, enabled = !saving && selected != initial) {
+                Text(stringResource(R.string.fourpril_proxy_restart_confirm))
+            }
+        },
+    )
 }
 
 @Composable
