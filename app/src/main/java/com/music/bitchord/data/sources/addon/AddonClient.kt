@@ -172,7 +172,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             key = keyOf(trimmed, params.toString()),
             describe = { "▶ addon search(${redact(baseUrl)}) q=\"$trimmed\" tier=$tier quality=${params[QUALITY_KEY]}" },
         ) {
-            fetch<AddonSearchResponse>(endpoint(listOf("search"), params + ("q" to trimmed)))
+            fetch<AddonSearchResponse>(endpoint(listOf("search"), params + ("q" to trimmed)), playbackLookup = true)
         }.map { it.tracks }
     }
 
@@ -197,7 +197,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             key = keyOf(trackId, params.toString()),
             describe = { "▶ addon stream(${redact(baseUrl)}) id=$trackId tier=$tier quality=${params[QUALITY_KEY]}" },
         ) {
-            fetch<AddonStream>(endpoint(listOf("stream", trackId), params))
+            fetch<AddonStream>(endpoint(listOf("stream", trackId), params), playbackLookup = true)
         }
     }
 
@@ -346,8 +346,8 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         return builder.build().toString()
     }
 
-    private suspend inline fun <reified T> fetch(url: String): Result<T> =
-        runCatching { json.decodeFromString<T>(body(url)) }
+    private suspend inline fun <reified T> fetch(url: String, playbackLookup: Boolean = false): Result<T> =
+        runCatching { json.decodeFromString<T>(body(url, playbackLookup)) }
             .onFailure { failure ->
                 if (failure is CancellationException) throw failure
                 // A miss is not worth a line. Everything else is: this is the
@@ -378,14 +378,14 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * fetched and the request tried once more. Any other refusal is final and
      * says why. None of these retries count against the 429 budget.
      */
-    private suspend fun body(url: String): String = withContext(Dispatchers.IO) {
+    private suspend fun body(url: String, playbackLookup: Boolean): String = withContext(Dispatchers.IO) {
         var attempt = 0
         var authRetries = 0
         var rejectedToken: String? = null
         while (true) {
             (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let { delay(it) }
             val retryAt = gatewayRetryAt.get()
-            if (retryAt != 0L && retryAt - System.nanoTime() > 0L) {
+            if (playbackLookup && retryAt != 0L && retryAt - System.nanoTime() > 0L) {
                 throw AddonUnavailable("Temporarily skipped after an addon gateway error")
             }
 
@@ -423,7 +423,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                     // The sources screen renders the two differently, and
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
-                    response.code == 502 || response.code == 503 || response.code == 504 -> {
+                    playbackLookup && response.code in 502..504 -> {
                         gatewayRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
                         throw AddonUnavailable("HTTP ${response.code}")
                     }
