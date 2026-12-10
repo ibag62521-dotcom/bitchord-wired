@@ -23,11 +23,7 @@ jobs:
           umask 077
           openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=BitChord-Emulator \
             -keyout "$RUNNER_TEMP/transport.key" -out "$RUNNER_TEMP/transport.pem" 2>/dev/null
-      - uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-transport-certificate
-          path: ${{ runner.temp }}/transport.pem
-          retention-days: 1
+          printf 'BENCHMARK_PUBLIC_CERT=%s\n' "$(base64 -w0 "$RUNNER_TEMP/transport.pem")"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
