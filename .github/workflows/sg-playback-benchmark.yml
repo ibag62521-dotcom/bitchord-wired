@@ -125,20 +125,26 @@ jobs:
           adb="$ANDROID_HOME/platform-tools/adb"
           emu="$ANDROID_HOME/emulator/emulator"
           image='system-images;android-35;google_apis;x86_64'
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc
           "$sdk/sdkmanager" --install emulator "$image" >/dev/null
+          df -m "$RUNNER_TEMP"
           "$emu" -accel-check
           export ANDROID_AVD_HOME="$RUNNER_TEMP/android-avds"
           mkdir -p "$ANDROID_AVD_HOME"
           "$sdk/avdmanager" create avd --force -n bitchord-benchmark -k "$image" -d pixel_6 \
             -p "$ANDROID_AVD_HOME/bitchord-benchmark.avd" <<< no
+          sed -i '/^disk.dataPartition.size=/d' "$ANDROID_AVD_HOME/bitchord-benchmark.avd/config.ini"
+          printf 'disk.dataPartition.size=2147483648\n' >> "$ANDROID_AVD_HOME/bitchord-benchmark.avd/config.ini"
           "$emu" -avd bitchord-benchmark -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect -accel on -dns-server 8.8.8.8,1.1.1.1 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+            -gpu swiftshader_indirect -accel on -partition-size 2048 -dns-server 8.8.8.8,1.1.1.1 > "$RUNNER_TEMP/emulator.log" 2>&1 &
           trap '"$adb" emu kill >/dev/null 2>&1 || true; rm -f "$RUNNER_TEMP"/transport.key "$RUNNER_TEMP"/profile.*' EXIT
           timeout 240 bash -c 'until [ "$("$1" shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 3; done' bash "$adb" ||
             { tail -50 "$RUNNER_TEMP/emulator.log"; exit 1; }
           "$adb" shell svc wifi enable
           "$adb" shell input keyevent 82
-          "$adb" install "$RUNNER_TEMP/bitchord-benchmark.apk"
+          echo "Android emulator boot complete"
+          timeout 180 "$adb" install "$RUNNER_TEMP/bitchord-benchmark.apk"
+          echo "Benchmark APK installed"
           "$adb" shell cmd package compile -m speed -f com.dev.bitchord
           endpoint="repos/$GITHUB_REPOSITORY/contents/.github/benchmark-input/$GITHUB_RUN_ID.cms.b64?ref=test/android-proxy-benchmark"
           for ((poll=0; poll<96; poll++)); do
