@@ -37,6 +37,9 @@ jobs:
             github.event.repository.private &&
             (inputs.publish_link_update || (github.event_name == 'push' &&
             contains(github.event.head_commit.message, '[private-apk]'))) }}
+      WIREGUARD_REV: d03b7439f517eeed13d12edc1f922ee0e640cd13
+      WIREGUARD_GO: '1.26.10'
+      WIREGUARD_NDK: '28.2.13676358'
       BITCHORD_LINK_SIGNER_SHA256: b15752f531b0708750f2d3c32113cf6838e9abf45909c3ec65a89504c910d3de
     steps:
       - name: Require the fork's main branch for prerelease publication
@@ -58,7 +61,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: seo-rii/morphe-patches
-          ref: d03b7439f517eeed13d12edc1f922ee0e640cd13
+          ref: ${{ env.WIREGUARD_REV }}
           path: wireguard-source
           sparse-checkout: |
             native/wireguard
@@ -66,32 +69,45 @@ jobs:
             LICENSE
             NOTICE
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-go@v6
+      - name: Restore cached WireGuard native libraries
+        id: wireguard-cache
+        uses: actions/cache@v4
         with:
-          go-version: '1.26.10'
+          path: |
+            wireguard-source/native/wireguard/build/android/arm64-v8a/libmorphewireguard.so
+            wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so
+          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64
+      - uses: actions/setup-go@v6
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.WIREGUARD_GO }}
           cache: false
-      - name: Install Android SDK 37 and native Android NDK r28c
+      - name: Ensure the Android SDK and native build dependencies are installed
+        env:
+          WIREGUARD_CACHE_HIT: ${{ steps.wireguard-cache.outputs.cache-hit }}
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] &&
              [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
             "$sdkmanager" --install "platforms;android-37.0"
           fi
-          "$sdkmanager" --install "ndk;28.2.13676358"
-      - name: Build embedded WireGuard (arm64-v8a and x86_64)
+          if [ "$WIREGUARD_CACHE_HIT" != true ]; then
+            "$sdkmanager" --install "ndk;$WIREGUARD_NDK"
+          fi
+      - name: Compile WireGuard native libraries on cache miss
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
         run: |
-          test "$(git -C wireguard-source rev-parse HEAD)" = d03b7439f517eeed13d12edc1f922ee0e640cd13
-          # Hosted runners may set ANDROID_NDK_HOME to an older NDK.
-          # The native script prioritizes that variable over ANDROID_HOME,
-          # so force the installed r28c path instead of accepting a mismatch.
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$WIREGUARD_NDK"
           test -f "$ANDROID_NDK_HOME/source.properties"
-          sed -n '/Pkg.Revision/p' "$ANDROID_NDK_HOME/source.properties"
           bash wireguard-source/scripts/build-wireguard-android.sh arm64-v8a x86_64
+      - name: Bundle WireGuard and its license files
+        run: |
+          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
           for abi in arm64-v8a x86_64; do
-            mkdir -p "app/src/main/jniLibs/$abi"
-            cp "wireguard-source/native/wireguard/build/android/$abi/libmorphewireguard.so" "app/src/main/jniLibs/$abi/"
-            test -s "app/src/main/jniLibs/$abi/libmorphewireguard.so"
+            library="wireguard-source/native/wireguard/build/android/$abi/libmorphewireguard.so"
+            test -s "$library"
+            install -D -m 644 "$library" "app/src/main/jniLibs/$abi/libmorphewireguard.so"
           done
           mkdir -p app/src/main/assets/wireguard/licenses
           cp wireguard-source/LICENSE wireguard-source/NOTICE app/src/main/assets/wireguard/licenses/
@@ -150,11 +166,15 @@ jobs:
       # significantly overstates the UI jank compared with a normal release.
       # Keep the dev package ID but build the release-equivalent, minified,
       # resource-shrunk optimized variant. All original rendering code stays.
-      - name: Assemble R8-optimized direct-install development APK
-        run: bash ./gradlew --no-daemon :app:assembleDevOptimized
-      - name: Run unit tests
-        if: ${{ !inputs.publish_prerelease }}
-        run: bash ./gradlew --no-daemon :app:testDevDebugUnitTest
+      - name: Build the R8-optimized APK and run unit tests
+        env:
+          PUBLISH_UPSTREAM_PRERELEASE: ${{ inputs.publish_prerelease }}
+        run: |
+          tasks=(:app:assembleDevOptimized)
+          if [ "$PUBLISH_UPSTREAM_PRERELEASE" != true ]; then
+            tasks+=(:app:testDevDebugUnitTest)
+          fi
+          bash ./gradlew --no-daemon --build-cache --parallel "${tasks[@]}"
       - name: Collect clearly labeled test APKs
         if: ${{ !inputs.publish_prerelease }}
         run: |
