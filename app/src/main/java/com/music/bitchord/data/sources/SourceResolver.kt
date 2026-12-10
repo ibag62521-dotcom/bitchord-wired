@@ -7,6 +7,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
+import com.music.bitchord.download.Downloader
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -42,6 +43,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
+    private const val LOSSLESS_PROBE_TIMEOUT_MS = 1_500L
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -291,7 +293,9 @@ object SourceResolver {
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val request = requestForNow()
-        val (source, stream) = bestAcross(rankedAbove(youtube.configId, active), target, request)
+        val (source, stream) = bestAcross(
+            rankedAbove(youtube.configId, active), target, request, refine = ::verifyLosslessPlayback,
+        )
             ?: return null
         // Says what was found, not what the caller will do with it. This
         // line used to read "substituted" unconditionally, including for
@@ -303,6 +307,15 @@ object SourceResolver {
                 " at ${stream.format.summary}" + if (stream.belowRequest) " (below request)" else "",
         )
         return stream
+    }
+
+    private suspend fun verifyLosslessPlayback(source: MusicSource, stream: SourceStream): SourceStream? {
+        if (stream.format.isLossless != true) return stream
+        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, LOSSLESS_PROBE_TIMEOUT_MS) != null) {
+            return stream
+        }
+        TrackLog.w(TAG, "${source.displayName}: lossless stream did not open within the playback probe budget")
+        return null
     }
 
     /**
@@ -450,7 +463,9 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val quick = rankedAbove(youtube.configId, active).filter { it.kind.worthPrefetching }
         if (quick.isEmpty()) return null
-        val (source, stream) = bestAcross(quick, target, requestForNow()) ?: return null
+        val (source, stream) = bestAcross(
+            quick, target, requestForNow(), refine = ::verifyLosslessPlayback,
+        ) ?: return null
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
@@ -554,6 +569,9 @@ object SourceResolver {
             strictLength = true,
             requireSharedArtist = true,
             driftSec = upgradeSlackSec(),
+            refine = { candidate, stream ->
+                if (worthSwapping(stream.format, playing)) verifyLosslessPlayback(candidate, stream) else stream
+            },
         ) { candidate, stream ->
             worthSwapping(stream.format, playing).also { worth ->
                 // Named rather than skipped silently. This is the one refusal
