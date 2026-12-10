@@ -7,6 +7,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -29,6 +32,7 @@ object StartupAudioRange {
     private const val MAX_OPENINGS = 2
     private const val EXPIRY_MS = 4_000L
     private const val HANDOFF_WAIT_MS = 350L
+    private const val VERIFY_WAIT_MS = 2_250L
     private const val HEAD_BYTES = 16L * 1024
 
     private val scope = CoroutineScope(Dispatchers.IO)
@@ -84,6 +88,20 @@ object StartupAudioRange {
             }
         })
         return opening
+    }
+
+    internal suspend fun verify(videoId: String, url: String, headers: Map<String, String>): Boolean {
+        val opening = prepare(videoId, url, headers) ?: return false
+        try {
+            opening.approved = withTimeoutOrNull(VERIFY_WAIT_MS) {
+                suspendCancellableCoroutine { waiter ->
+                    opening.ready.whenComplete { response, _ -> waiter.resume(response != null) }
+                }
+            } == true
+            return opening.approved
+        } finally {
+            if (!opening.approved) discard(opening)
+        }
     }
 
     internal fun discard(opening: Opening) {
