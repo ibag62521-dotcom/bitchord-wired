@@ -76,7 +76,7 @@ jobs:
           path: |
             wireguard-source/native/wireguard/build/android/arm64-v8a/libmorphewireguard.so
             wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so
-          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64
+          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64-${{ hashFiles('.github/scripts/tune-wireguard-tcp.py') }}
       - uses: actions/setup-go@v6
         if: steps.wireguard-cache.outputs.cache-hit != 'true'
         with:
@@ -100,6 +100,7 @@ jobs:
           test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$WIREGUARD_NDK"
           test -f "$ANDROID_NDK_HOME/source.properties"
+          python3 .github/scripts/tune-wireguard-tcp.py wireguard-source/native/wireguard "$RUNNER_TEMP/bitchord-wireguard-tcp"
           bash wireguard-source/scripts/build-wireguard-android.sh arm64-v8a x86_64
       - name: Bundle WireGuard and its license files
         run: |
