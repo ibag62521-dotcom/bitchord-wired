@@ -40,8 +40,10 @@ def main() -> None:
     original = tun_source.read_text(encoding="utf-8")
     if original.count(ANCHOR) != 1:
         raise SystemExit("WireGuard netstack changed; review the receive-window patch")
-    tun_source.write_text(original.replace(ANCHOR, TUNING + ANCHOR), encoding="utf-8")
-    subprocess.run(["gofmt", "-w", tun_source], check=True)
+    formatted = subprocess.check_output(
+        ["gofmt"], input=original.replace(ANCHOR, TUNING + ANCHOR), text=True,
+    )
+    tun_source.write_text(formatted, encoding="utf-8")
     subprocess.run(
         ["go", "mod", "edit", "-replace", f"{MODULE}={patched_dir}"],
         cwd=module_dir,
