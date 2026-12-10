@@ -191,6 +191,10 @@ jobs:
           for round in 1 2 3; do
             echo "Benchmark round $round"
             if python3 .github/benchmark/measure_cold_playback.py "$RUNNER_TEMP/profile.conf"; then
+              echo "Repeating the successful cohort with fresh app data"
+              "$adb" shell pm clear com.dev.bitchord
+              "$adb" shell cmd package compile -m speed -f com.dev.bitchord
+              python3 .github/benchmark/measure_cold_playback.py "$RUNNER_TEMP/profile.conf"
               exit 0
             fi
             if [ "$round" = 3 ]; then exit 1; fi
