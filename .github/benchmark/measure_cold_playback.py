@@ -84,7 +84,9 @@ for video, title, artist in TRACKS:
     resolve = re.findall(rf"TIMING {video} total resolve: (\d+)ms", output)
     handoff = "opening audio range reused" in output
     print(f"{video}: first audio={elapsed}, controller={player[1] if player else None}, "
-          f"resolve={resolve[-1] if resolve else None}, opening_reused={handoff}", flush=True)
+          f"resolve={resolve[-1] if resolve else None}, opening_reused={handoff}, "
+          f"fallback_verified={'backup served the opening range first' in output}, "
+          f"probe_ms={re.findall(r'InnerTubeX [A-Za-z0-9_]+ probe: ([0-9]+)ms', output)}", flush=True)
     time.sleep(1)
 
 valid = [value for value in results if value is not None]
