@@ -56,6 +56,7 @@ object WireGuardConfImporter {
         // Native validates the WireGuard profile before it is stored, and the
         // private key is persisted encrypted with AndroidKeyStore AES-GCM.
         WireGuardProfileStore.saveValidated(context, profile)
+        WireGuardPerformance.reset(context)
         // commit() is synchronous. The helper process will kill this process
         // immediately after confirmation, so queued .apply() is not safe.
         AppProxyStore.save(
