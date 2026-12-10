@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="proxy_performance_title">프록시 성능</string>
+    <string name="proxy_performance_mtu">터널 MTU</string>
+    <string name="proxy_performance_mtu_detail">큰 파일을 받다가 자주 멈추면 1380 또는 1360을 시도해 보세요. 변경 전후의 속도를 비교할 수 있습니다.</string>
+    <string name="proxy_performance_mtu_value">%1$d바이트</string>
+    <string name="proxy_performance_dns">터널 DNS</string>
+    <string name="proxy_performance_dns_detail">WireGuard를 통해 주소를 조회할 서버를 선택합니다. 선택한 DNS 서버가 가져온 프로필의 라우팅 범위에 있어야 합니다.</string>
+    <string name="proxy_performance_keepalive">연결 유지</string>
+    <string name="proxy_performance_keepalive_detail">한동안 사용하지 않은 뒤 연결을 다시 여는 데 시간이 걸리면 25초마다 유지 패킷을 보냅니다.</string>
+    <string name="proxy_performance_keepalive_25">25초마다</string>
+    <string name="proxy_performance_profile">가져온 프로필 값 사용</string>
+    <string name="proxy_performance_cloudflare">Cloudflare (1.1.1.1)</string>
+    <string name="proxy_performance_google">Google (8.8.8.8)</string>
+    <string name="proxy_performance_measure">프록시 속도 측정</string>
+    <string name="proxy_performance_measure_detail">현재 터널을 통해 Cloudflare에서 최대 2 MiB를 다운로드합니다.</string>
+    <string name="proxy_performance_measuring">WireGuard 경로 측정 중…</string>
+    <string name="proxy_performance_measure_failed">현재 터널의 속도를 측정하지 못했습니다. 다시 시도해 주세요.</string>
+    <string name="proxy_performance_result">HTTP 응답 %1$dms · 다운로드 %2$.1f Mbps</string>
+    <string name="proxy_performance_save_failed">설정을 적용하지 못했습니다. 가져온 프로필이 선택한 설정을 지원하는지 확인해 주세요.</string>
+</resources>
