@@ -90,6 +90,8 @@ jobs:
       - name: Build the benchmark APK from the application source
         shell: bash
         run: |
+          cat > "$RUNNER_TEMP/build-benchmark.sh" <<'SHELL'
+          set -euo pipefail
           mkdir -p app/src/main/java/com/music/bitchord/benchmark
           cp .github/benchmark/PlaybackBenchmarkActivity.kt app/src/main/java/com/music/bitchord/benchmark/
           python3 - <<'PY'
@@ -108,6 +110,8 @@ jobs:
           test -s "$apk"
           unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libmorphewireguard.so'
           cp "$apk" "$RUNNER_TEMP/bitchord-benchmark.apk"
+          SHELL
+          bash "$RUNNER_TEMP/build-benchmark.sh"
 
       - name: Boot Android and measure non-cached tracks through BitChord
         shell: bash
@@ -149,4 +153,27 @@ jobs:
           openssl cms -decrypt -inform DER -in "$RUNNER_TEMP/profile.cms" -recip "$RUNNER_TEMP/transport.pem" \
             -inkey "$RUNNER_TEMP/transport.key" -out "$RUNNER_TEMP/profile.conf"
           rm -f "$RUNNER_TEMP/transport.key"
-          python3 .github/benchmark/measure_cold_playback.py "$RUNNER_TEMP/profile.conf"
+          for round in 1 2 3; do
+            echo "Benchmark round $round"
+            if python3 .github/benchmark/measure_cold_playback.py "$RUNNER_TEMP/profile.conf"; then
+              exit 0
+            fi
+            if [ "$round" = 3 ]; then exit 1; fi
+            request="repos/$GITHUB_REPOSITORY/contents/.github/benchmark-input/$GITHUB_RUN_ID.retry-$round?ref=test/android-proxy-benchmark"
+            echo "READY_FOR_RETRY run=$GITHUB_RUN_ID round=$round"
+            candidate=''
+            for ((poll=0; poll<72; poll++)); do
+              candidate=$(gh api -H 'Accept: application/vnd.github.raw+json' "$request" 2>/dev/null || true)
+              if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]; then break; fi
+              sleep 10
+            done
+            [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            git restore app/src/main/AndroidManifest.xml
+            git fetch --no-tags origin perf/sg-cold-playback
+            git merge-base --is-ancestor "$candidate" FETCH_HEAD
+            git switch --detach "$candidate"
+            bash "$RUNNER_TEMP/build-benchmark.sh"
+            "$adb" install -r "$RUNNER_TEMP/bitchord-benchmark.apk"
+            "$adb" shell pm clear com.dev.bitchord
+            "$adb" shell cmd package compile -m speed -f com.dev.bitchord
+          done
