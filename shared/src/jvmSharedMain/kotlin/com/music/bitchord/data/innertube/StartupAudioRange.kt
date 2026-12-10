@@ -33,7 +33,7 @@ object StartupAudioRange {
     private const val EXPIRY_MS = 4_000L
     private const val HANDOFF_WAIT_MS = 350L
     private const val VERIFY_WAIT_MS = 2_250L
-    private const val HEAD_BYTES = 16L * 1024
+    private const val HEAD_BYTES = 4L * 1024
 
     private val scope = CoroutineScope(Dispatchers.IO)
     private val openings = ConcurrentHashMap<HttpUrl, Opening>()
