@@ -510,7 +510,7 @@ object StreamResolver {
         return stream
     }
 
-    private const val FOREGROUND_FALLBACK_DELAY_MS = 1_250L
+    private const val FOREGROUND_FALLBACK_DELAY_MS = 250L
 
     private data class ExtractedBackup(val stream: Stream, val hasOpeningBytes: Boolean)
 
@@ -617,7 +617,7 @@ object StreamResolver {
             } ?: return null
             currentCoroutineContext().ensureActive()
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") {
-                probe(found.url, openingFor = videoId.takeIf { prepareOpening() && attempt == 0 })
+                probe(found.url, openingFor = videoId.takeIf { prepareOpening() })
             }
             currentCoroutineContext().ensureActive()
             if (verdict == Probe.REFUSED) reportRefusal()
