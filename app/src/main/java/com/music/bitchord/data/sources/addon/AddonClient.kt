@@ -16,6 +16,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * One addon server, and every question this app knows how to ask it.
@@ -68,6 +69,8 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      */
     @Volatile
     private var quietUntilMs = 0L
+
+    private val gatewayRetryAt = AtomicLong(0L)
 
     /**
      * Whether this addon only answers the genuine app, so every request has to
@@ -381,6 +384,10 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         var rejectedToken: String? = null
         while (true) {
             (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let { delay(it) }
+            val retryAt = gatewayRetryAt.get()
+            if (retryAt != 0L && retryAt - System.nanoTime() > 0L) {
+                throw AddonUnavailable("Temporarily skipped after an addon gateway error")
+            }
 
             val auth = if (authRequired) authHeaders(url, rejectedToken) else emptyMap()
             val request = Request.Builder().url(url)
@@ -410,12 +417,16 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                     }
                     response.code == 404 -> throw AddonNotFound()
                     // A 5xx is a server having a bad minute and will be tried
-                    // again on the next track; a 4xx is this app asking for
+                    // again later; a 4xx is this app asking for
                     // something it will never be given — a wrong URL, a token
                     // that has expired — and no amount of retrying fixes it.
                     // The sources screen renders the two differently, and
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
+                    response.code == 502 || response.code == 503 || response.code == 504 -> {
+                        gatewayRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
+                        throw AddonUnavailable("HTTP ${response.code}")
+                    }
                     response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}")
                     response.code != 429 -> throw AddonException("HTTP ${response.code}")
                     attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting BitChord")
@@ -583,6 +594,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         const val STREAM_TTL_MS = 5 * 60 * 1000L
 
         private const val MAX_RETRIES = 2
+        private val GATEWAY_PAUSE_NANOS = TimeUnit.SECONDS.toNanos(20)
 
         /** [body]'s "send again now": an auth handshake, not back-pressure. */
         private const val RETRY_NOW = -1L
