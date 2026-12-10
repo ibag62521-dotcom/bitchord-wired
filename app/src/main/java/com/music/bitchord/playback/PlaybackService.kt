@@ -1908,7 +1908,7 @@ class PlaybackService : MediaLibraryService() {
         // DsdExtractorsFactory: the stock extractors plus DSF/DFF, which Media3
         // cannot open at all. A DSD file leaves the extractor as float PCM.
         mediaSourceFactory = DefaultMediaSourceFactory(
-            MusicOnlyPlayback.holdingFactory(AudioCache.playbackFactory(defaultDataSourceFactory)),
+            AudioCache.playbackFactory(defaultDataSourceFactory),
             DsdExtractorsFactory(),
         )
             .setLoadErrorHandlingPolicy(PermanentAwareLoadErrorPolicy())
@@ -2440,6 +2440,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun smoothSwapCurrentTrackVersion(
         targetMediaItem: MediaItem,
+        keepCurrentOnFailure: Boolean = false,
         onSwapCommitted: (() -> Unit)? = null,
     ) {
         val activePlayer = player ?: return
@@ -2467,6 +2468,12 @@ class PlaybackService : MediaLibraryService() {
 
         val sourceSong = currentItem.toSong()
         val targetSong = targetMediaItem.toSong()
+        fun stillCurrent(): Boolean =
+            player === activePlayer &&
+                activePlayer.currentMediaItemIndex == currentIndex &&
+                activePlayer.currentMediaItem?.mediaId == sourceSong.videoId &&
+                (!keepCurrentOnFailure || MusicOnlyPlayback.isActive())
+
         // YouTube's own map for an officially paired cut, which needs nothing
         // fetched or measured — so it is used whether or not smart alignment
         // is on, and the measurement is skipped.
@@ -2515,10 +2522,7 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
 
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex ||
-                    activePlayer.currentMediaItem?.mediaId != sourceSong.videoId
-                ) {
+                if (!stillCurrent()) {
                     swappingMediaId = null
                     return@launch
                 }
@@ -2531,6 +2535,10 @@ class PlaybackService : MediaLibraryService() {
                     (activePlayer.isPlaying || activePlayer.playbackState == Player.STATE_READY)
 
                 if (!canCrossfade || standbyPlayer == null) {
+                    if (keepCurrentOnFailure) {
+                        swappingMediaId = null
+                        return@launch
+                    }
                     val pos = alignedPosition(activePlayer.currentPosition)
                     val wasPlaying = activePlayer.playWhenReady
                     activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
@@ -2569,9 +2577,7 @@ class PlaybackService : MediaLibraryService() {
             val timeoutAt = SystemClock.elapsedRealtime() + 7_000L
             var isReady = false
             while (isActive && SystemClock.elapsedRealtime() < timeoutAt) {
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex
-                ) {
+                if (!stillCurrent()) {
                     // Active player moved to another track or was changed
                     standbyPlayer.stop()
                     standbyPlayer.clearMediaItems()
@@ -2591,11 +2597,15 @@ class PlaybackService : MediaLibraryService() {
             }
 
             if (!isReady) {
-                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
                 standbyPlayer.stop()
                 standbyPlayer.clearMediaItems()
                 standbyPlayer.volume = 1f
                 swappingMediaId = null
+                if (keepCurrentOnFailure) {
+                    TrackLog.w("BitChord", "music-only: audio version failed to prepare; keeping the video's audio", about = sourceSong.videoId)
+                    return@launch
+                }
+                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
                 val pos = alignedPosition(activePlayer.currentPosition)
                 activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                 activePlayer.seekTo(currentIndex, pos)
@@ -2649,6 +2659,16 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
+            if (keepCurrentOnFailure && (standbyPlayer.playbackState != Player.STATE_READY ||
+                    (activePlayer.isPlaying && !standbyPlayer.isPlaying))
+            ) {
+                standbyPlayer.stop()
+                standbyPlayer.clearMediaItems()
+                standbyPlayer.volume = 1f
+                swappingMediaId = null
+                return@launch
+            }
+
             // Smooth equal-power crossfade transition (~550ms audio morph)
             val swapCrossfadeMs = 550L
             val fadeStart = SystemClock.elapsedRealtime()
@@ -2661,7 +2681,7 @@ class PlaybackService : MediaLibraryService() {
                     val elapsed = SystemClock.elapsedRealtime() - fadeStart
                     val progress = (elapsed.toFloat() / swapCrossfadeMs).coerceIn(0f, 1f)
 
-                    if (player !== activePlayer || activePlayer.currentMediaItemIndex != currentIndex) {
+                    if (!stillCurrent() || (keepCurrentOnFailure && standbyPlayer.playerError != null)) {
                         standbyPlayer.stop()
                         standbyPlayer.clearMediaItems()
                         standbyPlayer.volume = 1f
@@ -7217,12 +7237,17 @@ class PlaybackService : MediaLibraryService() {
     private fun lookUpMusicOnly(video: Song) {
         if (musicOnlyLookups[video.videoId]?.isActive == true) return
         musicOnlyLookups[video.videoId] = scope.launch {
-            val audio = withTimeoutOrNull(MusicOnlyPlayback.ANSWER_TIMEOUT_MS) {
-                runCatching { YtMusicRepository.resolveAudio(video) }.getOrNull()
+            val audio = try {
+                withTimeoutOrNull(MusicOnlyPlayback.ANSWER_TIMEOUT_MS) {
+                    runCatching { YtMusicRepository.resolveAudio(video) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .getOrNull()
+                }
+            } finally {
+                musicOnlyLookups.remove(video.videoId)
             }
-            musicOnlyLookups.remove(video.videoId)
-            if (audio == null || audio.videoId == video.videoId) {
-                TrackLog.d("BitChord", "music-only: no audio version, playing the video's own audio", about = video.videoId)
+            if (audio == null || audio.videoId == video.videoId || audio.isVideo) {
+                TrackLog.d("BitChord", "music-only: no separate audio version; using the video's audio", about = video.videoId)
                 MusicOnlyPlayback.settle(video.videoId)
             }
             val live = player ?: return@launch
@@ -7240,10 +7265,11 @@ class PlaybackService : MediaLibraryService() {
             newContextCycleId = item.contextCycleId,
         )
         val isCurrent = index == exoPlayer.currentMediaItemIndex
-        // Only already audible when the setting was turned on with a video
-        // playing: that one is switched over like the player menu's switch.
+        // A background match can arrive after the video audio has started.
+        // Keep that audio playing until the alternate cut is ready to fade in.
         if (isCurrent && exoPlayer.isPlaying) {
-            smoothSwapCurrentTrackVersion(replacement)
+            MusicOnlyPlayback.settle(video.videoId)
+            smoothSwapCurrentTrackVersion(replacement, keepCurrentOnFailure = true)
             return
         }
         val position = if (isCurrent) exoPlayer.currentPosition else 0L
