@@ -2,6 +2,7 @@ package com.music.bitchord.download
 
 import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.Http
+import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.innertube.PlayerClient
 import com.music.bitchord.data.innertube.StreamResolver
 import kotlinx.coroutines.CancellationException
@@ -15,6 +16,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -266,7 +268,9 @@ object Downloader {
         headers: Map<String, String>,
         statedCodec: String? = null,
         timeoutMs: Long? = null,
+        onTimeout: (() -> Unit)? = null,
     ): Probe? = withContext(Dispatchers.IO) {
+        val started = System.nanoTime()
         runCatching {
             val request = Request.Builder().url(url)
                 .header("Range", "bytes=0-${PROBE_BYTES - 1}")
@@ -280,6 +284,7 @@ object Downloader {
             call.awaitResponse().use { response ->
                 if (response.code !in 200..299) {
                     Log.w(TAG, "probe refused (HTTP ${response.code})")
+                    if (onTimeout != null) TrackLog.w(TAG, "playback probe refused HTTP ${response.code}")
                     return@use null
                 }
                 // A 206 states the whole length after the slash; a 200 is a
@@ -292,10 +297,22 @@ object Downloader {
                 val source = response.body?.source() ?: return@use null
                 source.request(PROBE_BYTES.toLong())
                 val head = source.buffer.readByteArray(minOf(source.buffer.size, PROBE_BYTES.toLong()))
-                sniff(head, response.header("Content-Type").orEmpty(), statedCodec, total)
+                sniff(head, response.header("Content-Type").orEmpty(), statedCodec, total).also { result ->
+                    if (onTimeout != null) {
+                        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                        TrackLog.d(TAG, "playback probe HTTP ${response.code}, bytes=${head.size}, elapsed=${elapsed}ms, recognized=${result != null}")
+                    }
+                }
             }
         }.onFailure {
             if (it is CancellationException) throw it
+            coroutineContext.ensureActive()
+            if (onTimeout != null) {
+                val timedOut = it is InterruptedIOException && (it is java.net.SocketTimeoutException || it.message?.contains("timeout", ignoreCase = true) == true || it.message?.contains("timed out", ignoreCase = true) == true)
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                TrackLog.w(TAG, "playback probe failed: ${it.javaClass.simpleName}, timeout=$timedOut, elapsed=${elapsed}ms")
+                if (timedOut) onTimeout()
+            }
             Log.w(TAG, "could not probe source file: ${it.message}")
         }.getOrNull()
     }

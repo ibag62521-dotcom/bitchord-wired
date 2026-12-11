@@ -44,6 +44,7 @@ object SourceResolver {
 
     private const val TAG = "BitChord"
     private const val PLAYBACK_PROBE_TIMEOUT_MS = 1_500L
+    private const val PLAYBACK_PROBE_RECOVERY_MS = 3_500L
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -310,8 +311,21 @@ object SourceResolver {
     }
 
     private suspend fun verifyPlaybackStart(source: MusicSource, stream: SourceStream): SourceStream? {
-        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_TIMEOUT_MS) != null) {
+        var timedOut = false
+        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_TIMEOUT_MS,
+                onTimeout = { timedOut = true }) != null) {
             return stream
+        }
+        // Only a timeout gets a second chance. A rejected HTTP status or invalid
+        // container is not retried. Each source runs independently in bestAcross;
+        // a fast usable stream still wins immediately and cancels slower candidates.
+        if (timedOut) {
+            TrackLog.d(TAG, "${source.displayName}: fast playback probe timed out; trying bounded recovery")
+            if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_RECOVERY_MS,
+                    onTimeout = {}) != null) {
+                TrackLog.d(TAG, "${source.displayName}: playback probe recovered")
+                return stream
+            }
         }
         TrackLog.w(TAG, "${source.displayName}: stream did not pass the playback-start probe")
         return null
