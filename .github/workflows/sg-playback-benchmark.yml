@@ -9,115 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      WIREGUARD_REV: d03b7439f517eeed13d12edc1f922ee0e640cd13
-      WIREGUARD_GO: '1.26.10'
-      WIREGUARD_NDK: '28.2.13676358'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-      # Native source is public and pinned. This compiles the userspace tunnel
-      # into the SAME APK; no Morphe patcher, prebuilt VPN app or VpnService.
-      - name: Checkout pinned WireGuard userspace source
-        uses: actions/checkout@v4
-        with:
-          repository: seo-rii/morphe-patches
-          ref: ${{ env.WIREGUARD_REV }}
-          path: wireguard-source
-          sparse-checkout: |
-            native/wireguard
-            scripts/build-wireguard-android.sh
-            LICENSE
-            NOTICE
-          sparse-checkout-cone-mode: false
-      - name: Restore cached WireGuard native libraries
-        id: wireguard-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            wireguard-source/native/wireguard/build/android/arm64-v8a/libmorphewireguard.so
-            wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so
-          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64-${{ hashFiles('.github/scripts/tune-wireguard-tcp.py') }}
-      - uses: actions/setup-go@v6
-        if: steps.wireguard-cache.outputs.cache-hit != 'true'
-        with:
-          go-version: ${{ env.WIREGUARD_GO }}
-          cache: false
-      - name: Ensure the Android SDK and native build dependencies are installed
-        env:
-          WIREGUARD_CACHE_HIT: ${{ steps.wireguard-cache.outputs.cache-hit }}
-        run: |
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] &&
-             [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
-            "$sdkmanager" --install "platforms;android-37.0"
-          fi
-          if [ "$WIREGUARD_CACHE_HIT" != true ]; then
-            "$sdkmanager" --install "ndk;$WIREGUARD_NDK"
-          fi
-      - name: Compile WireGuard native libraries on cache miss
-        if: steps.wireguard-cache.outputs.cache-hit != 'true'
-        run: |
-          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$WIREGUARD_NDK"
-          test -f "$ANDROID_NDK_HOME/source.properties"
-          python3 .github/scripts/tune-wireguard-tcp.py wireguard-source/native/wireguard "$RUNNER_TEMP/bitchord-wireguard-tcp"
-          bash wireguard-source/scripts/build-wireguard-android.sh arm64-v8a x86_64
-      - name: Bundle WireGuard and its license files
-        run: |
-          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
-          for abi in arm64-v8a x86_64; do
-            library="wireguard-source/native/wireguard/build/android/$abi/libmorphewireguard.so"
-            test -s "$library"
-            install -D -m 644 "$library" "app/src/main/jniLibs/$abi/libmorphewireguard.so"
-          done
-          mkdir -p app/src/main/assets/wireguard/licenses
-          cp wireguard-source/LICENSE wireguard-source/NOTICE app/src/main/assets/wireguard/licenses/
-          cp -a wireguard-source/native/wireguard/licenses/. app/src/main/assets/wireguard/licenses/
-      - name: Build the benchmark APK from the application source
-        shell: bash
-        run: |
-          cat > "$RUNNER_TEMP/build-benchmark.sh" <<'SHELL'
-          set -euo pipefail
-          mkdir -p app/src/main/java/com/music/bitchord/benchmark
-          cp .github/benchmark/PlaybackBenchmarkActivity.kt app/src/main/java/com/music/bitchord/benchmark/
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("app/src/main/AndroidManifest.xml")
-          manifest = path.read_text()
-          assert manifest.count("</application>") == 1
-          activity = '<activity android:name="com.music.bitchord.benchmark.PlaybackBenchmarkActivity" android:exported="true" />'
-          path.write_text(manifest.replace("</application>", activity + "\n    </application>"))
-          PY
-          bash ./gradlew :app:assembleDevDebug --console=plain
-          apk=$(find app/build/outputs/apk/dev/debug -name '*x86_64*apk' -print -quit)
-          if [ -z "$apk" ]; then
-            apk=$(find app/build/outputs/apk/dev/debug -name '*.apk' -print -quit)
-          fi
-          test -s "$apk"
-          unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libmorphewireguard.so'
-          cp "$apk" "$RUNNER_TEMP/bitchord-benchmark.apk"
-          SHELL
-          bash "$RUNNER_TEMP/build-benchmark.sh"
-
-      - uses: actions/cache/save@v4
-        with:
-          path: |
-            ${{ runner.temp }}/bitchord-benchmark.apk
-            ${{ runner.temp }}/build-benchmark.sh
-            app/src/main/jniLibs
-            app/src/main/assets/wireguard/licenses
-          key: sg-benchmark-apk-${{ github.sha }}
-
   measure:
-    needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -129,14 +23,20 @@ jobs:
             ${{ runner.temp }}/build-benchmark.sh
             app/src/main/jniLibs
             app/src/main/assets/wireguard/licenses
-          key: sg-benchmark-apk-${{ github.sha }}
+          key: sg-benchmark-apk-4d4b86310eb1790109f95462f3c8586313c6f5f8
           fail-on-cache-miss: true
-      - name: Generate a one-use profile transport certificate
+      - name: Generate and share a one-use public certificate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
           openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj /CN=BitChord-Emulator \
             -keyout "$RUNNER_TEMP/transport.key" -out "$RUNNER_TEMP/transport.pem" 2>/dev/null
-          printf 'BENCHMARK_PUBLIC_CERT=%s\n' "$(base64 -w0 "$RUNNER_TEMP/transport.pem")"
+          input_id="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          gh api --silent --method PUT "repos/$GITHUB_REPOSITORY/contents/.github/benchmark-input/$input_id.pem" \
+            --raw-field branch=test/android-proxy-benchmark \
+            --raw-field message="Make the benchmark runner public certificate available" \
+            --raw-field content="$(base64 -w0 "$RUNNER_TEMP/transport.pem")"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
