@@ -25,8 +25,8 @@ import java.util.concurrent.TimeoutException
 
 /**
  * Starts the opening audio range while the resolver checks a later range.
- * Only a successful later-range check makes the opening response available
- * to Media3. Media3 reads its original body and still owns closing it.
+ * The resolver approves the opening response before Media3 can read it.
+ * Media3 reads its original body and still owns closing it.
  */
 object StartupAudioRange {
     private const val MAX_OPENINGS = 2
@@ -93,16 +93,19 @@ object StartupAudioRange {
     internal suspend fun verify(videoId: String, url: String, headers: Map<String, String>): Boolean {
         val opening = prepare(videoId, url, headers) ?: return false
         try {
-            opening.approved = withTimeoutOrNull(VERIFY_WAIT_MS) {
-                suspendCancellableCoroutine { waiter ->
-                    opening.ready.whenComplete { response, _ -> waiter.resume(response != null) }
-                }
-            } == true
+            opening.approved = hasVerifiedBytes(opening)
             return opening.approved
         } finally {
             if (!opening.approved) discard(opening)
         }
     }
+
+    internal suspend fun hasVerifiedBytes(opening: Opening): Boolean =
+        withTimeoutOrNull(VERIFY_WAIT_MS) {
+            suspendCancellableCoroutine { waiter ->
+                opening.ready.whenComplete { response, _ -> waiter.resume(response != null) }
+            }
+        } == true
 
     internal fun discard(opening: Opening) {
         if (openings.remove(opening.request.url, opening)) opening.cancel()
