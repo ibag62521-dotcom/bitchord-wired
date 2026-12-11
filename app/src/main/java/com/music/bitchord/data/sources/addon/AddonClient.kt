@@ -385,7 +385,9 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         var rejectedToken: String? = null
         while (true) {
             (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let {
-                if (playbackLookup) throw AddonUnavailable("Temporarily rate limited; use another source")
+                if (playbackLookup && it > FAST_RETRY_MAX_MS) {
+                    throw AddonUnavailable("Temporarily rate limited; use another source")
+                }
                 delay(it)
             }
             val authRetryAt = authenticationRetryAt.get()
@@ -432,7 +434,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                     response.code == 404 -> throw AddonNotFound()
                     playbackLookup && response.code == 401 -> {
                         authenticationRetryAt.set(System.nanoTime() + AUTH_PAUSE_NANOS)
-                        throw AddonException("HTTP 401 — addon session expired or authorization required")
+                        throw AddonException("HTTP 401")
                     }
                     // A 5xx is a server having a bad minute and will be tried
                     // again later; a 4xx is this app asking for
@@ -453,7 +455,11 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             }
             if (wait == RETRY_NOW) continue
             quietUntilMs = System.currentTimeMillis() + wait
-            if (playbackLookup) throw AddonUnavailable("Temporarily rate limited; use another source")
+            // Keep a brief retry (including Retry-After: 0), but never hold the
+            // playback race for a long backoff or repeated rate-limit response.
+            if (playbackLookup && (wait > FAST_RETRY_MAX_MS || attempt > 0)) {
+                throw AddonUnavailable("Temporarily rate limited; use another source")
+            }
             attempt++
         }
         // Unreachable: every path out of the loop returns or throws.
@@ -623,6 +629,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
 
         /** The `error="..."` parameter of a `WWW-Authenticate: BitChord` challenge. */
         private val AUTH_ERROR = Regex("""error="([^"]*)"""")
+        private const val FAST_RETRY_MAX_MS = 500L
         private const val BACKOFF_BASE_MS = 500L
         private const val BACKOFF_CAP_MS = 8_000L
 
