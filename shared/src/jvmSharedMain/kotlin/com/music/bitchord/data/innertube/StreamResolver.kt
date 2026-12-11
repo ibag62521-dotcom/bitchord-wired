@@ -617,7 +617,8 @@ object StreamResolver {
             } ?: return null
             currentCoroutineContext().ensureActive()
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") {
-                probe(found.url, openingFor = videoId.takeIf { prepareOpening() })
+                if (prepareOpening() && !uploaded) probePlaybackStart(videoId, found.url)
+                else probe(found.url)
             }
             currentCoroutineContext().ensureActive()
             if (verdict == Probe.REFUSED) reportRefusal()
@@ -1018,6 +1019,44 @@ object StreamResolver {
             if (result == Probe.OK) opening.approved = true else StartupAudioRange.discard(opening)
         }
         return result
+    }
+
+    /**
+     * Start on a real audio response at byte zero. Keep checking the later
+     * range so the benchmark can reject a fast start on a truncated stream.
+     */
+    private suspend fun probePlaybackStart(videoId: String, url: String): Probe {
+        if (isLiveUrl(url)) return probe(url)
+        val opening = StartupAudioRange.prepare(videoId, url, mediaHeadersFor(url)) ?: return probe(url)
+        val logContext = TrackLog.about(videoId)
+        val head = resolverScope.async(logContext) { StartupAudioRange.hasVerifiedBytes(opening) }
+        val later = resolverScope.async(logContext) { probe(url) }
+        var keepOpening = false
+        try {
+            val (verdict, openingWon) = select<Pair<Probe, Boolean>> {
+                later.onAwait { it to false }
+                head.onAwait { ready ->
+                    if (ready) Probe.OK to true else later.await() to false
+                }
+            }
+            if (verdict != Probe.OK) return verdict
+            opening.approved = true
+            keepOpening = true
+            if (openingWon) {
+                TrackLog.d(TAG, "TIMING $videoId using verified opening before later range")
+                resolverScope.async(logContext) {
+                    val check = later.await()
+                    TrackLog.d(TAG, "TIMING $videoId later range after opening: $check")
+                }
+            }
+            return Probe.OK
+        } finally {
+            head.cancel()
+            if (!keepOpening) {
+                later.cancel()
+                StartupAudioRange.discard(opening)
+            }
+        }
     }
 
     private val REFUSAL_CODES = setOf(403, 404, 410)
