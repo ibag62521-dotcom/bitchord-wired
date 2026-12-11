@@ -1,6 +1,7 @@
 package com.music.bitchord.data.sources.module
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
@@ -88,7 +89,21 @@ internal class SharedCalls<T>(
                 live
             } else {
                 if (entries.size >= MAX_ENTRIES) prune()
-                Pending(scope.async { produce() }, now()).also { entries[key] = it }
+                // Remove a failed producer even when every original waiter was cancelled.
+                // LAZY ensures the identity is published before the producer can finish.
+                lateinit var pending: Pending<T>
+                val work = scope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        produce().also { if (it.isFailure) entries.remove(key, pending) }
+                    } catch (t: Throwable) {
+                        entries.remove(key, pending)
+                        throw t
+                    }
+                }
+                pending = Pending(work, now())
+                entries[key] = pending
+                work.start()
+                pending
             }
         }
         return entry.work.await().also { result ->
