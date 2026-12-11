@@ -1866,6 +1866,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _homePendingShelves.value = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
         loadTopPicks(identity, rebuild = false)
         viewModelScope.launch {
+            YtMusicRepository.warmRecommendationTaste()
+        }
+        viewModelScope.launch {
             launch {
                 try {
                     YtMusicRepository.home()

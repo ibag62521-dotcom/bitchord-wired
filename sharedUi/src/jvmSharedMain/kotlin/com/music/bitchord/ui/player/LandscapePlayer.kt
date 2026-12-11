@@ -331,14 +331,7 @@ internal fun LandscapeArtwork(
                 .background(Color.Black.copy(alpha = 0.18f)),
             contentAlignment = Alignment.Center,
         ) {
-            if (!artLoaded && !canvasRendered) {
-                Icon(
-                    imageVector = BitChordIcons.MusicNote,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.35f),
-                    modifier = Modifier.fillMaxSize(0.36f),
-                )
-            }
+            // Missing artwork retains the existing empty sleeve.
             AutoMixPlayerCover(
                 art = art,
                 frames = autoMixFrames.baseUnderCanvas(canvasPair),

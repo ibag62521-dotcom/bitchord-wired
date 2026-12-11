@@ -189,11 +189,11 @@ object TopPicks {
             .distinctBy { it.videoId }
             .shuffled()
             .take(STATION_SIZE - core.size)
-        val station = (core + extra).shuffled()
+        val station = YtMusicRepository.rankForTaste((core + extra).shuffled())
         Log.d(TAG, "station ${pick.kind}: mix=${mix.size} core=${core.size} radios=${seeds.size} extra=${extra.size}")
         when {
             station.size >= MIN_FILTERED_QUEUE -> Result.success(station)
-            mix.isNotEmpty() -> Result.success(mix.shuffled())
+            mix.any(::keep) -> Result.success(YtMusicRepository.rankForTaste(mix.filter(::keep).shuffled()))
             else -> Result.failure(IllegalStateException("${pick.kind} came back empty"))
         }
     }

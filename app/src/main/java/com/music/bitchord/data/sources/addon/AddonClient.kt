@@ -16,7 +16,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * One addon server, and every question this app knows how to ask it.
@@ -69,9 +68,6 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      */
     @Volatile
     private var quietUntilMs = 0L
-
-    private val gatewayRetryAt = AtomicLong(0L)
-    private val authenticationRetryAt = AtomicLong(0L)
 
     /**
      * Whether this addon only answers the genuine app, so every request has to
@@ -173,7 +169,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             key = keyOf(trimmed, params.toString()),
             describe = { "▶ addon search(${redact(baseUrl)}) q=\"$trimmed\" tier=$tier quality=${params[QUALITY_KEY]}" },
         ) {
-            fetch<AddonSearchResponse>(endpoint(listOf("search"), params + ("q" to trimmed)), playbackLookup = true)
+            fetch<AddonSearchResponse>(endpoint(listOf("search"), params + ("q" to trimmed)))
         }.map { it.tracks }
     }
 
@@ -198,7 +194,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             key = keyOf(trackId, params.toString()),
             describe = { "▶ addon stream(${redact(baseUrl)}) id=$trackId tier=$tier quality=${params[QUALITY_KEY]}" },
         ) {
-            fetch<AddonStream>(endpoint(listOf("stream", trackId), params), playbackLookup = true)
+            fetch<AddonStream>(endpoint(listOf("stream", trackId), params))
         }
     }
 
@@ -347,8 +343,8 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         return builder.build().toString()
     }
 
-    private suspend inline fun <reified T> fetch(url: String, playbackLookup: Boolean = false): Result<T> =
-        runCatching { json.decodeFromString<T>(body(url, playbackLookup)) }
+    private suspend inline fun <reified T> fetch(url: String): Result<T> =
+        runCatching { json.decodeFromString<T>(body(url)) }
             .onFailure { failure ->
                 if (failure is CancellationException) throw failure
                 // A miss is not worth a line. Everything else is: this is the
@@ -379,25 +375,12 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * fetched and the request tried once more. Any other refusal is final and
      * says why. None of these retries count against the 429 budget.
      */
-    private suspend fun body(url: String, playbackLookup: Boolean): String = withContext(Dispatchers.IO) {
+    private suspend fun body(url: String): String = withContext(Dispatchers.IO) {
         var attempt = 0
         var authRetries = 0
         var rejectedToken: String? = null
         while (true) {
-            (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let {
-                if (playbackLookup && it > FAST_RETRY_MAX_MS) {
-                    throw AddonUnavailable("Temporarily rate limited; use another source")
-                }
-                delay(it)
-            }
-            val authRetryAt = authenticationRetryAt.get()
-            if (playbackLookup && authRetryAt != 0L && authRetryAt - System.nanoTime() > 0L) {
-                throw AddonUnavailable("Authentication required; check addon session")
-            }
-            val retryAt = gatewayRetryAt.get()
-            if (playbackLookup && retryAt != 0L && retryAt - System.nanoTime() > 0L) {
-                throw AddonUnavailable("Temporarily skipped after an addon gateway error")
-            }
+            (quietUntilMs - System.currentTimeMillis()).takeIf { it > 0 }?.let { delay(it) }
 
             val auth = if (authRequired) authHeaders(url, rejectedToken) else emptyMap()
             val request = Request.Builder().url(url)
@@ -406,13 +389,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                 .apply { auth.forEach { (name, value) -> header(name, value) } }
                 .build()
 
-            val responseCall = try {
-                client.newCall(request).execute()
-            } catch (e: java.io.IOException) {
-                if (playbackLookup) gatewayRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
-                throw e
-            }
-            val wait = responseCall.use { response ->
+            val wait = client.newCall(request).execute().use { response ->
                 val authChallenge = response.takeIf { it.code == 401 }
                     ?.header("WWW-Authenticate")
                     ?.takeIf { it.trimStart().startsWith("BitChord", ignoreCase = true) }
@@ -432,21 +409,13 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                         RETRY_NOW
                     }
                     response.code == 404 -> throw AddonNotFound()
-                    playbackLookup && response.code == 401 -> {
-                        authenticationRetryAt.set(System.nanoTime() + AUTH_PAUSE_NANOS)
-                        throw AddonException("HTTP 401")
-                    }
                     // A 5xx is a server having a bad minute and will be tried
-                    // again later; a 4xx is this app asking for
+                    // again on the next track; a 4xx is this app asking for
                     // something it will never be given — a wrong URL, a token
                     // that has expired — and no amount of retrying fixes it.
                     // The sources screen renders the two differently, and
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
-                    playbackLookup && response.code >= 500 -> {
-                        gatewayRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
-                        throw AddonUnavailable("HTTP ${response.code}")
-                    }
                     response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}")
                     response.code != 429 -> throw AddonException("HTTP ${response.code}")
                     attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting BitChord")
@@ -455,11 +424,6 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             }
             if (wait == RETRY_NOW) continue
             quietUntilMs = System.currentTimeMillis() + wait
-            // Keep a brief retry (including Retry-After: 0), but never hold the
-            // playback race for a long backoff or repeated rate-limit response.
-            if (playbackLookup && (wait > FAST_RETRY_MAX_MS || attempt > 0)) {
-                throw AddonUnavailable("Temporarily rate limited; use another source")
-            }
             attempt++
         }
         // Unreachable: every path out of the loop returns or throws.
@@ -512,8 +476,6 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         searches.clear()
         streams.clear()
         quietUntilMs = 0L
-        gatewayRetryAt.set(0L)
-        authenticationRetryAt.set(0L)
         authRequired = false
     }
 
@@ -621,15 +583,12 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         const val STREAM_TTL_MS = 5 * 60 * 1000L
 
         private const val MAX_RETRIES = 2
-        private val GATEWAY_PAUSE_NANOS = TimeUnit.SECONDS.toNanos(20)
-        private val AUTH_PAUSE_NANOS = TimeUnit.MINUTES.toNanos(5)
 
         /** [body]'s "send again now": an auth handshake, not back-pressure. */
         private const val RETRY_NOW = -1L
 
         /** The `error="..."` parameter of a `WWW-Authenticate: BitChord` challenge. */
         private val AUTH_ERROR = Regex("""error="([^"]*)"""")
-        private const val FAST_RETRY_MAX_MS = 500L
         private const val BACKOFF_BASE_MS = 500L
         private const val BACKOFF_CAP_MS = 8_000L
 

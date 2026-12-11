@@ -33,6 +33,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
@@ -43,6 +44,34 @@ import java.util.concurrent.ConcurrentHashMap
 object YtMusicRepository {
 
     private const val TAG = "BitChord"
+
+    private data class TasteSnapshot(val cookie: String, val songs: List<Song>, val at: Long)
+    @Volatile private var tasteSnapshot: TasteSnapshot? = null
+    private val tasteLock = Mutex()
+
+    /** Best effort, called off the playback path. Read-only and scoped to the active account. */
+    suspend fun warmRecommendationTaste() = tasteLock.withLock {
+        val cookie = Innertube.cookie ?: return@withLock
+        if (tasteSnapshot?.let { it.cookie == cookie && System.currentTimeMillis() - it.at < 300_000L } == true) return@withLock
+        val liked = withTimeoutOrNull(5_000L) { browseSongs(LIKED_MUSIC).getOrNull()?.songs }.orEmpty()
+        val playlists = withTimeoutOrNull(12_000L) {
+            val ids = libraryPlaylists().getOrNull().orEmpty().mapNotNull { it.browseId }
+                .filter { it.startsWith("VL") && it != LIKED_MUSIC }.distinct().take(6)
+            coroutineScope { ids.map { id -> async { browseSongs(id).getOrNull()?.songs.orEmpty().take(100) } }.awaitAll().flatten() }
+        }.orEmpty()
+        if (Innertube.cookie == cookie && (liked.isNotEmpty() || playlists.isNotEmpty())) {
+            tasteSnapshot = TasteSnapshot(cookie, (liked + playlists).distinctBy { it.videoId }, System.currentTimeMillis())
+        }
+    }
+
+    /** No network, audio downloads, or additional stream resolution on radio startup. */
+    internal fun rankForTaste(candidates: List<Song>, seedId: String? = null, local: List<Song> = emptyList()): List<Song> {
+        val cookie = Innertube.cookie
+        if (cookie == null) return TasteRanker.rank(candidates, local, emptyList(), emptyMap(), seedId)
+        val saved = tasteSnapshot?.takeIf { it.cookie == cookie }?.songs.orEmpty()
+        val recent = historyMemo?.takeIf { it.cookie == cookie }?.songs.orEmpty()
+        return TasteRanker.rank(candidates, saved + local, recent, LikeState.overrides.value, seedId)
+    }
     private val moodGenreShelfCache = ConcurrentHashMap<String, List<HomeShelf>>()
     // Includes unchanged video fallbacks as well as successful matches. The
     // queue prefetcher asks before a track becomes current; remembering its
@@ -83,7 +112,17 @@ object YtMusicRepository {
      */
     suspend fun home(): Result<HomeFeed> = call("home") {
         val home = Innertube.browse("FEmusic_home")
-        HomeFeed(InnertubeParser.parseHome(home), InnertubeParser.continuationToken(home))
+        val shelves = InnertubeParser.parseHome(home).map { shelf ->
+            val title = shelf.title.lowercase(Locale.ROOT)
+            if (listOf("quick pick", "recommended song", "빠른 선곡", "추천곡", "おすすめの曲").none { it in title }) shelf
+            else {
+                val tracks = shelf.items.mapNotNull { item -> item.videoId?.let { Song(it, item.title, InnertubeParser.artistFromSubtitle(item.subtitle), item.thumbnailUrl) } }
+                val byId = shelf.items.filter { it.videoId != null }.associateBy { it.videoId }
+                val ranked = rankForTaste(tracks).mapNotNull { byId[it.videoId] }.iterator()
+                shelf.copy(items = shelf.items.mapNotNull { if (it.videoId == null) it else if (ranked.hasNext()) ranked.next() else null })
+            }
+        }
+        HomeFeed(shelves, InnertubeParser.continuationToken(home))
     }
 
     /** Recently played is rendered independently, at the top of the Play page. */
@@ -227,7 +266,7 @@ object YtMusicRepository {
                 )
             }
         }.orEmpty()
-        if (qpSongs.isNotEmpty()) return@call qpSongs
+        if (qpSongs.isNotEmpty()) return@call rankForTaste(qpSongs)
 
         // 2. All shelves on Home (excluding shelves mentioning recent/history, and skipping top shelf if multiple exist)
         val candidateShelves = if (shelves.size > 1) {
@@ -251,7 +290,7 @@ object YtMusicRepository {
             }
         }.distinctBy { it.videoId }
 
-        if (homeShelfSongs.isNotEmpty()) return@call homeShelfSongs
+        if (homeShelfSongs.isNotEmpty()) return@call rankForTaste(homeShelfSongs)
 
         // 3. Any shelf items on Home that have videoId
         val allHomeTrackSongs = shelves.flatMap { shelf ->
@@ -268,7 +307,7 @@ object YtMusicRepository {
         }.distinctBy { it.videoId }
 
         val uniqueAllHome = allHomeTrackSongs.filterNot { it.videoId in excludeSongIds }
-        if (uniqueAllHome.isNotEmpty()) return@call uniqueAllHome
+        if (uniqueAllHome.isNotEmpty()) return@call rankForTaste(uniqueAllHome)
 
         // 4. Explore / New releases
         val explore = runCatching { shelvesOf("FEmusic_new_releases") }.getOrDefault(emptyList())
@@ -285,10 +324,10 @@ object YtMusicRepository {
             }
         }.distinctBy { it.videoId }
 
-        if (exploreSongs.isNotEmpty()) return@call exploreSongs
+        if (exploreSongs.isNotEmpty()) return@call rankForTaste(exploreSongs)
 
         // 5. Fallback if everything was filtered out
-        allHomeTrackSongs.ifEmpty { exploreSongs }
+        rankForTaste(allHomeTrackSongs.ifEmpty { exploreSongs }.filterNot { it.videoId in excludeSongIds })
     }
 
     private const val HISTORY = "FEmusic_history"
@@ -655,7 +694,7 @@ object YtMusicRepository {
      */
     suspend fun radio(videoId: String, preferVideo: Boolean = false): Result<List<Song>> =
         call("radio:$videoId:$preferVideo") {
-            InnertubeParser.parseWatchQueue(Innertube.next(videoId), preferVideo = preferVideo)
+            rankForTaste(InnertubeParser.parseWatchQueue(Innertube.next(videoId), preferVideo = preferVideo), seedId = videoId)
         }
 
     /**
@@ -1180,9 +1219,10 @@ object YtMusicRepository {
      * built for the listener rather than picked by them.
      */
     suspend fun watchQueue(target: WatchTarget): Result<List<Song>> = call("watch:${target.playlistId}") {
-        InnertubeParser.parseWatchQueue(
+        val songs = InnertubeParser.parseWatchQueue(
             Innertube.nextPlaylist(target.playlistId, target.videoId, target.params),
         ).filterNot { it.isVideo }
+        if (target.playlistId.startsWith("RDAMVM")) rankForTaste(songs, seedId = target.videoId) else songs
     }
 
     /**

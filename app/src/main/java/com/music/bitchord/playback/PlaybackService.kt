@@ -37,7 +37,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -136,7 +135,6 @@ import com.music.bitchord.data.discord.discordAudioQualityLine
 import com.music.bitchord.data.innertube.PlaybackTracker
 import com.music.bitchord.data.stats.ListeningRecorder
 import com.music.bitchord.data.innertube.PlayerClient
-import com.music.bitchord.data.innertube.StartupAudioRange
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.Song
@@ -1625,9 +1623,7 @@ class PlaybackService : MediaLibraryService() {
                 NerdStats.recordSource(videoId, "YouTube")
                 val streamUrl = try {
                     runBlocking(about) {
-                        withTimeout(RESOLVE_TIMEOUT_MS) {
-                            StreamResolver.resolveForPlayback(videoId, prepareOpening = dataSpec.position == 0L)
-                        }
+                        withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
                     }
                 } catch (e: TimeoutCancellationException) {
                     throw java.io.IOException("Direct YouTube resolution timed out for $videoId", e)
@@ -1768,9 +1764,7 @@ class PlaybackService : MediaLibraryService() {
             if (!SourceResolver.canSubstituteForYouTube()) {
                 val streamUrl = try {
                     runBlocking(about) {
-                        withTimeout(RESOLVE_TIMEOUT_MS) {
-                            StreamResolver.resolveForPlayback(videoId, prepareOpening = dataSpec.position == 0L)
-                        }
+                        withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
                     }
                 } catch (e: TimeoutCancellationException) {
                     throw java.io.IOException("Stream resolution timed out for $videoId", e)
@@ -1806,9 +1800,7 @@ class PlaybackService : MediaLibraryService() {
             if (AudioCache.heldByYouTube(dataSpec.key ?: AudioCache.cacheKeyOf(dataSpec.uri))) {
                 val streamUrl = try {
                     runBlocking(about) {
-                        withTimeout(RESOLVE_TIMEOUT_MS) {
-                            StreamResolver.resolveForPlayback(videoId, prepareOpening = dataSpec.position == 0L)
-                        }
+                        withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
                     }
                 } catch (e: TimeoutCancellationException) {
                     throw java.io.IOException("Stream resolution timed out for $videoId", e)
@@ -1833,7 +1825,6 @@ class PlaybackService : MediaLibraryService() {
                 resolveWithModulePriority(
                     videoId = videoId,
                     target = SourceResolver.targetIn(dataSpec.uri),
-                    prepareOpening = dataSpec.position == 0L,
                 )
             }
             when (won) {
@@ -1879,10 +1870,7 @@ class PlaybackService : MediaLibraryService() {
             // Innermost, so it chunks the real googlevideo URL the resolver
             // above has already substituted in — see [ChunkedDataSource] for
             // why an open-ended read of one is worth avoiding.
-            ChunkedDataSource.Factory(
-                OkHttpDataSource.Factory(StartupAudioRange.playbackClient),
-                STREAM_CHUNK_BYTES,
-            ),
+            ChunkedDataSource.Factory(OkHttpDataSource.Factory(Http.client), STREAM_CHUNK_BYTES),
         ) { dataSpec ->
             // Wrapped rather than folded into the resolver above so the record
             // is made in one place for every branch of it, and made from what
@@ -1910,7 +1898,7 @@ class PlaybackService : MediaLibraryService() {
         // DsdExtractorsFactory: the stock extractors plus DSF/DFF, which Media3
         // cannot open at all. A DSD file leaves the extractor as float PCM.
         mediaSourceFactory = DefaultMediaSourceFactory(
-            AudioCache.playbackFactory(defaultDataSourceFactory),
+            MusicOnlyPlayback.holdingFactory(AudioCache.playbackFactory(defaultDataSourceFactory)),
             DsdExtractorsFactory(),
         )
             .setLoadErrorHandlingPolicy(PermanentAwareLoadErrorPolicy())
@@ -2442,7 +2430,6 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun smoothSwapCurrentTrackVersion(
         targetMediaItem: MediaItem,
-        keepCurrentOnFailure: Boolean = false,
         onSwapCommitted: (() -> Unit)? = null,
     ) {
         val activePlayer = player ?: return
@@ -2470,12 +2457,6 @@ class PlaybackService : MediaLibraryService() {
 
         val sourceSong = currentItem.toSong()
         val targetSong = targetMediaItem.toSong()
-        fun stillCurrent(): Boolean =
-            player === activePlayer &&
-                activePlayer.currentMediaItemIndex == currentIndex &&
-                activePlayer.currentMediaItem?.mediaId == sourceSong.videoId &&
-                (!keepCurrentOnFailure || MusicOnlyPlayback.isActive())
-
         // YouTube's own map for an officially paired cut, which needs nothing
         // fetched or measured — so it is used whether or not smart alignment
         // is on, and the measurement is skipped.
@@ -2524,7 +2505,10 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
 
-                if (!stillCurrent()) {
+                if (player !== activePlayer ||
+                    activePlayer.currentMediaItemIndex != currentIndex ||
+                    activePlayer.currentMediaItem?.mediaId != sourceSong.videoId
+                ) {
                     swappingMediaId = null
                     return@launch
                 }
@@ -2537,10 +2521,6 @@ class PlaybackService : MediaLibraryService() {
                     (activePlayer.isPlaying || activePlayer.playbackState == Player.STATE_READY)
 
                 if (!canCrossfade || standbyPlayer == null) {
-                    if (keepCurrentOnFailure) {
-                        swappingMediaId = null
-                        return@launch
-                    }
                     val pos = alignedPosition(activePlayer.currentPosition)
                     val wasPlaying = activePlayer.playWhenReady
                     activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
@@ -2579,7 +2559,9 @@ class PlaybackService : MediaLibraryService() {
             val timeoutAt = SystemClock.elapsedRealtime() + 7_000L
             var isReady = false
             while (isActive && SystemClock.elapsedRealtime() < timeoutAt) {
-                if (!stillCurrent()) {
+                if (player !== activePlayer ||
+                    activePlayer.currentMediaItemIndex != currentIndex
+                ) {
                     // Active player moved to another track or was changed
                     standbyPlayer.stop()
                     standbyPlayer.clearMediaItems()
@@ -2599,15 +2581,11 @@ class PlaybackService : MediaLibraryService() {
             }
 
             if (!isReady) {
+                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
                 standbyPlayer.stop()
                 standbyPlayer.clearMediaItems()
                 standbyPlayer.volume = 1f
                 swappingMediaId = null
-                if (keepCurrentOnFailure) {
-                    TrackLog.w("BitChord", "music-only: audio version failed to prepare; keeping the video's audio", about = sourceSong.videoId)
-                    return@launch
-                }
-                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
                 val pos = alignedPosition(activePlayer.currentPosition)
                 activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                 activePlayer.seekTo(currentIndex, pos)
@@ -2661,16 +2639,6 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
-            if (keepCurrentOnFailure && (standbyPlayer.playbackState != Player.STATE_READY ||
-                    (activePlayer.isPlaying && !standbyPlayer.isPlaying))
-            ) {
-                standbyPlayer.stop()
-                standbyPlayer.clearMediaItems()
-                standbyPlayer.volume = 1f
-                swappingMediaId = null
-                return@launch
-            }
-
             // Smooth equal-power crossfade transition (~550ms audio morph)
             val swapCrossfadeMs = 550L
             val fadeStart = SystemClock.elapsedRealtime()
@@ -2683,7 +2651,7 @@ class PlaybackService : MediaLibraryService() {
                     val elapsed = SystemClock.elapsedRealtime() - fadeStart
                     val progress = (elapsed.toFloat() / swapCrossfadeMs).coerceIn(0f, 1f)
 
-                    if (!stillCurrent() || (keepCurrentOnFailure && standbyPlayer.playerError != null)) {
+                    if (player !== activePlayer || activePlayer.currentMediaItemIndex != currentIndex) {
                         standbyPlayer.stop()
                         standbyPlayer.clearMediaItems()
                         standbyPlayer.volume = 1f
@@ -4637,29 +4605,23 @@ class PlaybackService : MediaLibraryService() {
      * after the app had given up. Nothing in the log named it, because nothing
      * in the app had asked for it.
      *
-     * Stop for a permanent resolver failure, rejected stream credentials or
-     * a missing alternative stream. The service handles the fallback; other
-     * I/O failures keep Media3's default retry policy.
+     * Only [StreamResolver.PermanentlyUnplayableException] is refused, and it is
+     * refused rather than delayed because the resolver has already established
+     * the answer cannot change — it is the type it uses to say exactly that.
+     * Everything else keeps the default behaviour, which is right: a shaped
+     * response or a dropped connection is worth another go.
      */
     private class PermanentAwareLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
         override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-            val uri = loadErrorInfo.loadEventInfo.dataSpec.uri
-            if (isPermanent(loadErrorInfo.exception, uri)) return C.TIME_UNSET
+            if (isPermanent(loadErrorInfo.exception)) return C.TIME_UNSET
             return super.getRetryDelayMsFor(loadErrorInfo)
         }
 
-        private fun isPermanent(error: Throwable?, itemUri: Uri): Boolean {
+        private fun isPermanent(error: Throwable?): Boolean {
             var cause = error
             var depth = 0
             while (cause != null && depth++ < CAUSE_DEPTH) {
                 if (cause is StreamResolver.PermanentlyUnplayableException) return true
-                if (cause is HttpDataSource.InvalidResponseCodeException) {
-                    if (cause.responseCode == 401) return true
-                    if (itemUri.scheme == "bitchord" && (cause.responseCode == 404 || cause.responseCode == 410)) {
-                        val substituted = itemUri.getQueryParameter("v")?.let(StreamChoice::isSubstitute) == true
-                        if (PlaybackFallback.isAlternative(itemUri.toString(), substituted)) return true
-                    }
-                }
                 cause = cause.cause?.takeIf { it !== cause }
             }
             return false
@@ -4881,8 +4843,6 @@ class PlaybackService : MediaLibraryService() {
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
-        // An exhausted start is currently unavailable, not permanently missing.
-        // Don't paint a whole playlist unavailable when the device is offline.
         if (verdict == null && givingUp && neverStarted && !AudioCache.isOffline()) {
             UnplayableTracks.mark(item.toSong().videoId, temporary = true)
         }
@@ -6262,7 +6222,6 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun resolveWithModulePriority(
         videoId: String,
         target: TrackMatcher.Target,
-        prepareOpening: Boolean,
     ): Resolved {
         // A substitute already broke this track once — see
         // [StreamChoice.refuseSubstitutes]. Racing the modules again would find
@@ -6273,9 +6232,9 @@ class PlaybackService : MediaLibraryService() {
         // handing over the search that just cost three attempts would only
         // schedule a fourth.
         if (StreamChoice.substitutesRefused(videoId)) {
-            return Resolved.YouTube(StreamResolver.resolveForPlayback(videoId, prepareOpening))
+            return Resolved.YouTube(StreamResolver.resolve(videoId))
         }
-        if (DirectSourceGate.isActive()) return resolveDirect(videoId, target, prepareOpening)
+        if (DirectSourceGate.isActive()) return resolveDirect(videoId, target)
         NerdStats.onLosslessRaceStart(videoId)
         // Both legs are parented to the service's scope rather than to the
         // caller, so neither inherits whose track this is — see
@@ -6290,7 +6249,7 @@ class PlaybackService : MediaLibraryService() {
         // that need it, and an async that fails without ever being awaited is
         // an unhandled exception in this service's scope.
         val fallback = scope.async(Dispatchers.IO + TrackLog.about(videoId)) {
-            runCatching { StreamResolver.resolveForPlayback(videoId, prepareOpening) }
+            runCatching { StreamResolver.resolve(videoId) }
         }
 
         // First past the post. A null because [lookup] won is a module miss; a
@@ -6418,11 +6377,7 @@ class PlaybackService : MediaLibraryService() {
      * [replayAsManifest] re-prepares it with the type declared, which is a
      * short cut before the first note rather than a YouTube start and a seam.
      */
-    private suspend fun resolveDirect(
-        videoId: String,
-        target: TrackMatcher.Target,
-        prepareOpening: Boolean,
-    ): Resolved {
+    private suspend fun resolveDirect(videoId: String, target: TrackMatcher.Target): Resolved {
         val direct = runCatching { DirectSourceGate.lookup(videoId, target) }
             .onFailure { if (it is CancellationException) throw it }
             .getOrNull()
@@ -6439,7 +6394,7 @@ class PlaybackService : MediaLibraryService() {
             about = videoId,
         )
         val url = try {
-            StreamResolver.resolveForPlayback(videoId, prepareOpening)
+            StreamResolver.resolve(videoId)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             // YouTube cannot serve it, so a lookup still running is all that
@@ -7248,17 +7203,12 @@ class PlaybackService : MediaLibraryService() {
     private fun lookUpMusicOnly(video: Song) {
         if (musicOnlyLookups[video.videoId]?.isActive == true) return
         musicOnlyLookups[video.videoId] = scope.launch {
-            val audio = try {
-                withTimeoutOrNull(MusicOnlyPlayback.ANSWER_TIMEOUT_MS) {
-                    runCatching { YtMusicRepository.resolveAudio(video) }
-                        .onFailure { if (it is CancellationException) throw it }
-                        .getOrNull()
-                }
-            } finally {
-                musicOnlyLookups.remove(video.videoId)
+            val audio = withTimeoutOrNull(MusicOnlyPlayback.ANSWER_TIMEOUT_MS) {
+                runCatching { YtMusicRepository.resolveAudio(video) }.getOrNull()
             }
-            if (audio == null || audio.videoId == video.videoId || audio.isVideo) {
-                TrackLog.d("BitChord", "music-only: no separate audio version; using the video's audio", about = video.videoId)
+            musicOnlyLookups.remove(video.videoId)
+            if (audio == null || audio.videoId == video.videoId) {
+                TrackLog.d("BitChord", "music-only: no audio version, playing the video's own audio", about = video.videoId)
                 MusicOnlyPlayback.settle(video.videoId)
             }
             val live = player ?: return@launch
@@ -7276,11 +7226,10 @@ class PlaybackService : MediaLibraryService() {
             newContextCycleId = item.contextCycleId,
         )
         val isCurrent = index == exoPlayer.currentMediaItemIndex
-        // A background match can arrive after the video audio has started.
-        // Keep that audio playing until the alternate cut is ready to fade in.
+        // Only already audible when the setting was turned on with a video
+        // playing: that one is switched over like the player menu's switch.
         if (isCurrent && exoPlayer.isPlaying) {
-            MusicOnlyPlayback.settle(video.videoId)
-            smoothSwapCurrentTrackVersion(replacement, keepCurrentOnFailure = true)
+            smoothSwapCurrentTrackVersion(replacement)
             return
         }
         val position = if (isCurrent) exoPlayer.currentPosition else 0L

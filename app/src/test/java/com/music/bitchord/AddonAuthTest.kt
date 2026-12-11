@@ -129,20 +129,6 @@ class AddonAuthTest {
     }
 
     @Test
-    fun `foreign 401 preserves error and pauses repeated requests`() = runBlocking {
-        search = { MockResponse().setResponseCode(401).setHeader("WWW-Authenticate", "Bearer") }
-        val addon = client()
-        assertEquals("HTTP 401", addon.search("song", AddonClient.TIER_LOSSLESS).exceptionOrNull()?.message)
-        assertTrue(addon.search("another", AddonClient.TIER_LOSSLESS).isFailure)
-        assertEquals(1, searches().size)
-        assertTrue(issued.isEmpty())
-        addon.clear()
-        search = { ok() }
-        assertTrue(addon.search("another", AddonClient.TIER_LOSSLESS).isSuccess)
-        assertEquals(2, searches().size)
-    }
-
-    @Test
     fun `DER signatures become the 64-byte r-s form WebCrypto and JOSE verify`() {
         val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         // Enough rounds to hit r and s with leading zero bytes, the case naive conversions get wrong.

@@ -273,9 +273,7 @@ object StreamResolver {
      * starting a track, and ExoPlayer asks again for every re-open: each seek
      * outside the buffer, and each range the cache fills in.
      */
-    suspend fun resolve(videoId: String): String = resolveForPlayback(videoId, prepareOpening = false)
-
-    suspend fun resolveForPlayback(videoId: String, prepareOpening: Boolean): String {
+    suspend fun resolve(videoId: String): String {
         init
 
         recent[videoId]
@@ -287,7 +285,7 @@ object StreamResolver {
         // See [rememberUnplayable] for why this is the fix for "stuck loading".
         unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
 
-        val stream = coalescedResolve(videoId, prepareOpening)
+        val stream = coalescedResolve(videoId)
 
         // The container carries no bitrate field, so this is the only place the
         // real figure is ever known.
@@ -405,13 +403,13 @@ object StreamResolver {
      * single largest producer of lines in the log, and every one of them was
      * previously filed against whatever happened to be playing while the walk
      * ran, which for read-ahead is the track before this one.
-     */    private suspend fun coalescedResolve(videoId: String, prepareOpening: Boolean): Stream {
+     */    private suspend fun coalescedResolve(videoId: String): Stream {
         inFlight[videoId]?.let { return it.await() }
         // Started lazily so that losing the race below costs nothing: the walk
         // that gets discarded has not run a line, so cancelling it fires no
         // requests and leaves no half-finished deferred behind.
         val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId, prepareOpening)
+            resolveUncached(videoId)
         }
         val running = inFlight.putIfAbsent(videoId, walk)
         if (running != null) {
@@ -441,12 +439,10 @@ object StreamResolver {
 
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private suspend fun resolveUncached(videoId: String, prepareOpening: Boolean): Stream {
+    private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") {
-                innerTubeXStreamAllowingUploads(videoId, prepareOpening = prepareOpening)
-            }
+            timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId) }
                 ?.let { found ->
                     // A live broadcast's adaptive URL is one window of a stream
                     // that keeps growing: it plays the few seconds that exist
@@ -520,7 +516,6 @@ object StreamResolver {
         uploaded: Boolean = false,
         escalateToUpload: Boolean = true,
         playRefusedUpload: Boolean = false,
-        prepareOpening: Boolean = false,
     ): Stream? {
         val skip = mutableSetOf<String>()
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
@@ -532,9 +527,7 @@ object StreamResolver {
                 TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
                 return null
             } ?: return null
-            val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") {
-                probe(found.url, openingFor = videoId.takeIf { prepareOpening && attempt == 0 })
-            }
+            val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
             if (verdict == Probe.OK) {
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
                 return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
@@ -592,7 +585,6 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
-        prepareOpening: Boolean = false,
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
@@ -601,7 +593,7 @@ object StreamResolver {
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
             return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
         }
-        return innerTubeXStream(videoId, maxKbps, requireM4a, prepareOpening = prepareOpening)
+        return innerTubeXStream(videoId, maxKbps, requireM4a)
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
@@ -869,7 +861,7 @@ object StreamResolver {
      * [PlayerClient.forStreamUrl] — so this tests the request that matters
      * rather than a more favourable version of it.
      */
-    private fun probe(url: String, openingFor: String? = null): Probe {
+    private fun probe(url: String): Probe {
         val length = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -886,12 +878,7 @@ object StreamResolver {
             .header("Range", range)
         val sentHeaders = mediaHeadersFor(url)
         sentHeaders.forEach { (name, value) -> builder.header(name, value) }
-        val opening = if (openingFor != null && start > 0 && !isLiveUrl(url)) {
-            StartupAudioRange.prepare(openingFor, url, sentHeaders)
-        } else {
-            null
-        }
-        val result = try {
+        return try {
             prober.newCall(builder.build()).execute().use { response ->
                 val contentType = response.header("Content-Type")
                 val verdict = when {
@@ -921,10 +908,6 @@ object StreamResolver {
             TrackLog.w(TAG, "probe failed: ${e.message}")
             Probe.UNREACHABLE
         }
-        if (opening != null) {
-            if (result == Probe.OK) opening.approved = true else StartupAudioRange.discard(opening)
-        }
-        return result
     }
 
     private val REFUSAL_CODES = setOf(403, 404, 410)

@@ -7,7 +7,6 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
-import com.music.bitchord.download.Downloader
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -43,8 +42,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
-    private const val PLAYBACK_PROBE_TIMEOUT_MS = 1_500L
-    private const val PLAYBACK_PROBE_RECOVERY_MS = 3_500L
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -296,7 +293,7 @@ object SourceResolver {
         val request = requestForNow()
         val (source, stream) = bestAcross(
             rankedAbove(youtube.configId, active), target, request,
-            requireSharedArtist = target.artist.isNotBlank(), refine = ::verifyPlaybackStart,
+            requireSharedArtist = target.artist.isNotBlank(),
         )
             ?: return null
         // Says what was found, not what the caller will do with it. This
@@ -309,27 +306,6 @@ object SourceResolver {
                 " at ${stream.format.summary}" + if (stream.belowRequest) " (below request)" else "",
         )
         return stream
-    }
-
-    private suspend fun verifyPlaybackStart(source: MusicSource, stream: SourceStream): SourceStream? {
-        var timedOut = false
-        if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_TIMEOUT_MS,
-                onTimeout = { timedOut = true }) != null) {
-            return stream
-        }
-        // Only a timeout gets a second chance. A rejected HTTP status or invalid
-        // container is not retried. Each source runs independently in bestAcross;
-        // a fast usable stream still wins immediately and cancels slower candidates.
-        if (timedOut) {
-            TrackLog.d(TAG, "${source.displayName}: fast playback probe timed out; trying bounded recovery")
-            if (Downloader.probe(stream.url, stream.headers, stream.format.codec, PLAYBACK_PROBE_RECOVERY_MS,
-                    onTimeout = {}) != null) {
-                TrackLog.d(TAG, "${source.displayName}: playback probe recovered")
-                return stream
-            }
-        }
-        TrackLog.w(TAG, "${source.displayName}: stream did not pass the playback-start probe")
-        return null
     }
 
     /**
@@ -477,9 +453,7 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val quick = rankedAbove(youtube.configId, active).filter { it.kind.worthPrefetching }
         if (quick.isEmpty()) return null
-        val (source, stream) = bestAcross(
-            quick, target, requestForNow(), refine = ::verifyPlaybackStart,
-        ) ?: return null
+        val (source, stream) = bestAcross(quick, target, requestForNow()) ?: return null
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
@@ -583,9 +557,6 @@ object SourceResolver {
             strictLength = true,
             requireSharedArtist = true,
             driftSec = upgradeSlackSec(),
-            refine = { candidate, stream ->
-                if (worthSwapping(stream.format, playing)) verifyPlaybackStart(candidate, stream) else stream
-            },
         ) { candidate, stream ->
             worthSwapping(stream.format, playing).also { worth ->
                 // Named rather than skipped silently. This is the one refusal
