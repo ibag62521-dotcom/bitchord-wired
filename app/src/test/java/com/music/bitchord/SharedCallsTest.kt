@@ -77,6 +77,29 @@ class SharedCallsTest {
     }
 
     @Test
+    fun `failed abandoned producer is not cached`() = runBlocking {
+        val calls = AtomicInteger()
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val shared = shared<String>(ttlMs = 60_000)
+        val waiter = scope().launch {
+            shared.get("q", { "" }) {
+                calls.incrementAndGet()
+                started.complete(Unit)
+                release.await()
+                Result.failure(IllegalStateException("timeout"))
+            }
+        }
+        started.await()
+        waiter.cancelAndJoin()
+        release.complete(Unit)
+        withTimeout(5_000) { while (shared.size() != 0) yield() }
+        val answer = shared.get("q", { "" }) { calls.incrementAndGet(); Result.success("recovered") }
+        assertEquals("recovered", answer.getOrNull())
+        assertEquals(2, calls.get())
+    }
+
+    @Test
     fun `an explicit refresh drops a completed answer`() = runBlocking {
         val calls = AtomicInteger()
         val shared = shared<String>(ttlMs = 60_000)

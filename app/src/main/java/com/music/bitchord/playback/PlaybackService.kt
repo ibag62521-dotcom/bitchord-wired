@@ -6377,7 +6377,10 @@ class PlaybackService : MediaLibraryService() {
             return Resolved.Module(quick)
         }
 
-        val url = fallback.await().getOrThrow()
+        val url = fallback.await().getOrElse { failure ->
+            NerdStats.onLosslessRaceEnd(videoId)
+            throw failure
+        }
         // Marked pending only here, with the fallback's own bitrate in hand:
         // that figure is the answer to "better than what?" the second look
         // measures candidates against, and it isn't known until the client
