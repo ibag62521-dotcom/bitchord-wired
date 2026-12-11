@@ -27,6 +27,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import com.music.bitchord.data.UnplayableTracks
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.core.net.toUri
@@ -1021,6 +1022,7 @@ class PlaybackService : MediaLibraryService() {
                 // from here is a failure mid-song. Also the one thing that can
                 // say the queue is not simply unplayable end to end.
                 audibleMediaId = exoPlayer.currentMediaItem?.mediaId
+                exoPlayer.currentMediaItem?.toSong()?.videoId?.let(UnplayableTracks::clear)
                 consecutiveErrorSkips = 0
             }
             if (isPlaying) registerCurrentPlay()
@@ -4813,6 +4815,7 @@ class PlaybackService : MediaLibraryService() {
         // player on in between.
         val neverStarted = audibleMediaId != mediaId
         if (verdict != null) {
+            UnplayableTracks.mark(item.toSong().videoId)
             TrackLog.w("BitChord", "$mediaId cannot be played: $verdict", about = mediaId)
         } else if (givingUp) {
             TrackLog.w("BitChord", "$mediaId has failed $attempts times; leaving it alone", about = mediaId)

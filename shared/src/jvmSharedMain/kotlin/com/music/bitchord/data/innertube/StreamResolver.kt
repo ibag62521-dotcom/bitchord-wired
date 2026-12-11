@@ -1,6 +1,7 @@
 package com.music.bitchord.data.innertube
 
 import com.music.bitchord.data.MonotonicClock
+import com.music.bitchord.data.UnplayableTracks
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.NerdStats
@@ -377,6 +378,7 @@ object StreamResolver {
     fun onSessionChanged() {
         InnerTubeXResolver.onSessionChanged()
         unplayable.clear()
+        UnplayableTracks.clearAll()
         UploadedTracks.clear()
     }
 
