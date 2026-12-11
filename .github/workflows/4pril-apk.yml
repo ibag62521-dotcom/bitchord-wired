@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_link_update:
-        description: Build and publish a signed Bitchord Link update on private main
+        description: Build and publish a signed Bitchord Link update on trusted main
         type: boolean
         default: false
       publish_prerelease:
@@ -34,8 +34,8 @@ jobs:
       PUBLISH_LINK_UPDATE: >-
         ${{ github.ref == 'refs/heads/main' &&
             github.repository == 'ibag62521-dotcom/bitchord-wired' &&
-            github.event.repository.private &&
-            (inputs.publish_link_update || (github.event_name == 'push' &&
+            (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
+            ((github.event_name == 'workflow_dispatch' && inputs.publish_link_update) || (github.event_name == 'push' &&
             contains(github.event.head_commit.message, '[private-apk]'))) }}
       WIREGUARD_REV: d03b7439f517eeed13d12edc1f922ee0e640cd13
       WIREGUARD_GO: '1.26.10'
@@ -177,7 +177,7 @@ jobs:
           fi
           bash ./gradlew --no-daemon --build-cache --parallel "${tasks[@]}"
       - name: Collect clearly labeled test APKs
-        if: ${{ !inputs.publish_prerelease }}
+        if: ${{ !inputs.publish_prerelease && env.PUBLISH_LINK_UPDATE != 'true' }}
         run: |
           mkdir -p distribution
           for apk in app/build/outputs/apk/dev/optimized/*.apk; do
@@ -193,7 +193,7 @@ jobs:
           sha256sum distribution/*.apk > distribution/SHA256SUMS.txt
       - name: Upload the WireGuard test APK
         uses: actions/upload-artifact@v4
-        if: ${{ !inputs.publish_prerelease }}
+        if: ${{ !inputs.publish_prerelease && env.PUBLISH_LINK_UPDATE != 'true' }}
         continue-on-error: true
         with:
           name: BitChord-4pril-Android-TEST-APK
@@ -206,8 +206,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq '.isPrivate')" != true ]; then
-            echo '::error::The update destination must be private.'
+          if [ "$GITHUB_REPOSITORY" != "ibag62521-dotcom/bitchord-wired" ] || [ "$GITHUB_REF" != "refs/heads/main" ] ||
+             { [ "$GITHUB_EVENT_NAME" != "push" ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; }; then
+            echo '::error::Signed updates are restricted to trusted main builds of this repository.'
             exit 1
           fi
           apk="app/build/outputs/apk/dev/optimized/app-dev-arm64-v8a-optimized.apk"
@@ -272,6 +273,10 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Bitchord Link $version" \
             --notes "Signed ARM64 update with embedded WireGuard. Install over a previous Bitchord Link version signed with the permanent key. Older test APKs signed with a runner debug key require a one-time reinstall."
+      - name: Remove temporary release signing material
+        if: always() && env.PUBLISH_LINK_UPDATE == 'true'
+        run: |
+          rm -f keystore.properties "$RUNNER_TEMP/bitchord-link.p12"
       # Each successful feature-branch build creates a clearly labeled pre-release
       # with installable APK assets, so testers need no Morphe patcher or Actions ZIP.
       - name: Publish installable Android test APK to Releases
