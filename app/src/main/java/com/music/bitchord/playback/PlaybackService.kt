@@ -130,6 +130,7 @@ import com.music.bitchord.auth.SignedIn
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.UnplayableTracks
 import com.music.bitchord.data.discord.DiscordRPC
 import com.music.bitchord.data.discord.discordAudioQualityLine
 import com.music.bitchord.data.innertube.PlaybackTracker
@@ -1020,6 +1021,7 @@ class PlaybackService : MediaLibraryService() {
                 // Sound is out of the speaker, so whatever happens to this track
                 // from here is a failure mid-song. Also the one thing that can
                 // say the queue is not simply unplayable end to end.
+                exoPlayer.currentMediaItem?.toSong()?.videoId?.let(UnplayableTracks::clear)
                 audibleMediaId = exoPlayer.currentMediaItem?.mediaId
                 consecutiveErrorSkips = 0
             }
@@ -4813,6 +4815,7 @@ class PlaybackService : MediaLibraryService() {
         // player on in between.
         val neverStarted = audibleMediaId != mediaId
         if (verdict != null) {
+            UnplayableTracks.mark(item.toSong().videoId)
             TrackLog.w("BitChord", "$mediaId cannot be played: $verdict", about = mediaId)
         } else if (givingUp) {
             TrackLog.w("BitChord", "$mediaId has failed $attempts times; leaving it alone", about = mediaId)
@@ -4878,6 +4881,11 @@ class PlaybackService : MediaLibraryService() {
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
+        // An exhausted start is currently unavailable, not permanently missing.
+        // Don't paint a whole playlist unavailable when the device is offline.
+        if (verdict == null && givingUp && neverStarted && !AudioCache.isOffline()) {
+            UnplayableTracks.mark(item.toSong().videoId, temporary = true)
+        }
         scope.launch(TrackLog.about(mediaId)) {
             // Long enough for the released source to let go of the cache keys
             // about to be removed, short enough to read as a stutter.

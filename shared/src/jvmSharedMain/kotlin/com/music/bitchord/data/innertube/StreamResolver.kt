@@ -375,6 +375,7 @@ object StreamResolver {
      * hearing now that there is a session to send.
      */
     fun onSessionChanged() {
+        com.music.bitchord.data.UnplayableTracks.clearAll()
         InnerTubeXResolver.onSessionChanged()
         unplayable.clear()
         UploadedTracks.clear()

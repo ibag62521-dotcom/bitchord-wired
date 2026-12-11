@@ -12,6 +12,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import com.music.bitchord.data.UnplayableTracks
+import com.music.bitchord.sharedui.resources.Res
+import com.music.bitchord.sharedui.resources.track_not_playable
+import org.jetbrains.compose.resources.stringResource
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,21 +72,43 @@ fun ExplicitSongTitle(
     badgeColor: Color = color,
     fadeOverflow: Boolean = false,
 ) {
+    val verdicts by UnplayableTracks.expiries.collectAsState()
+    val expiry = verdicts[song.videoId]
+    var unavailable by remember(song.videoId, expiry) { mutableStateOf(UnplayableTracks.remainingMs(expiry) > 0L) }
+    LaunchedEffect(song.videoId, expiry) {
+        val remaining = UnplayableTracks.remainingMs(expiry)
+        unavailable = remaining > 0L
+        if (remaining > 0L) {
+            delay(remaining)
+            unavailable = false
+        }
+    }
+    val titleColor = if (unavailable) color.copy(alpha = color.alpha * 0.55f) else color
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
         if (song.isExplicit == true) {
             ExplicitBadge(badgeColor)
             Spacer(Modifier.width(6.dp))
         }
         if (fadeOverflow) {
-            FadingLine(text = song.title, style = style, color = color, modifier = Modifier.weight(1f, fill = false))
+            FadingLine(text = song.title, style = style, color = titleColor, modifier = Modifier.weight(1f, fill = false))
         } else {
             Text(
                 text = song.title,
                 style = style,
-                color = color,
+                color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        if (unavailable) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = stringResource(Res.string.track_not_playable),
+                style = MaterialTheme.typography.labelSmall,
+                color = badgeColor.copy(alpha = badgeColor.alpha * 0.75f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

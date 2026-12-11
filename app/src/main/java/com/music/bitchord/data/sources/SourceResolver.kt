@@ -295,7 +295,8 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val request = requestForNow()
         val (source, stream) = bestAcross(
-            rankedAbove(youtube.configId, active), target, request, refine = ::verifyPlaybackStart,
+            rankedAbove(youtube.configId, active), target, request,
+            requireSharedArtist = target.artist.isNotBlank(), refine = ::verifyPlaybackStart,
         )
             ?: return null
         // Says what was found, not what the caller will do with it. This
