@@ -24,7 +24,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
  */
 @Composable
 fun CoverPlaceholder(
-    icon: ImageVector,
+    icon: ImageVector?,
     modifier: Modifier = Modifier,
     /** The surface the gradient is cut from — a release page passes its palette's. */
     base: Color = MaterialTheme.colorScheme.surfaceVariant,
@@ -38,11 +38,13 @@ fun CoverPlaceholder(
         ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint.copy(alpha = 0.6f),
-            modifier = Modifier.fillMaxSize(iconFraction),
-        )
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint.copy(alpha = 0.6f),
+                modifier = Modifier.fillMaxSize(iconFraction),
+            )
+        }
     }
 }
