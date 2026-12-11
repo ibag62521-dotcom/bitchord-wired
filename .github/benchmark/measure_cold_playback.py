@@ -80,12 +80,19 @@ for video, title, artist in TRACKS:
     player = re.search(r"BitChordBenchmark.*PLAYING " + video + r" (\d+)", output)
     first_audio = re.findall(r"TIMING first audio: (\d+)ms since track selected", output)
     elapsed = int(first_audio[-1]) if player and first_audio else None
-    results.append(elapsed)
+    # A faster first frame only qualifies if the later range remains playable.
+    early_open = f"TIMING {video} using verified opening before later range" in output
+    deferred_check = "not_needed"
+    if early_open:
+        pattern = rf"TIMING {video} later range after opening: ([A-Z]+)"
+        verification = re.search(pattern, await_line(pattern, 7))
+        deferred_check = verification[1] if verification else "missing"
+    results.append(elapsed if deferred_check in ("not_needed", "OK") else None)
     resolve = re.findall(rf"TIMING {video} total resolve: (\d+)ms", output)
     handoff = "opening audio range reused" in output
     print(f"{video}: first audio={elapsed}, controller={player[1] if player else None}, "
           f"resolve={resolve[-1] if resolve else None}, opening_reused={handoff}, "
-          f"fallback_verified={'backup served the opening range first' in output}, "
+          f"later_range={deferred_check}, fallback_verified={'backup served the opening range first' in output}, "
           f"probe_ms={re.findall(r'InnerTubeX [A-Za-z0-9_]+ probe: ([0-9]+)ms', output)}", flush=True)
     time.sleep(1)
 
