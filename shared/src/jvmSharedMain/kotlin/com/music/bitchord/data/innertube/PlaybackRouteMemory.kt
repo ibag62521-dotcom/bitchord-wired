@@ -3,6 +3,15 @@ package com.music.bitchord.data.innertube
 /** Process-local, short-lived hints. Never a permanent content verdict. */
 internal class PlaybackRouteMemory(private val now: () -> Long) {
     private var preferUntil = 0L
+    private var refusalWindowUntil = 0L
+    private var recentRefusals = 0
+
+    @Synchronized fun hedgeDelayMs(id: String): Long = when {
+        prefersNewPipe(id) -> 150L
+        preferredInnerTube(id) != null -> 850L
+        refusalWindowUntil > now() && recentRefusals >= 2 -> 200L
+        else -> 850L
+    }
     private val tracks = LinkedHashMap<String, Long>()
     private val profiles = LinkedHashMap<Pair<String, String>, Long>()
     private val innerTube = LinkedHashMap<String, Pair<String, Long>>()
@@ -14,6 +23,8 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
         if (innerTube.size >= 128) innerTube.remove(innerTube.keys.first())
         innerTube[id] = profile to (now() + 60_000L)
         tracks.remove(id)
+        recentRefusals = 0
+        refusalWindowUntil = 0L
     }
 
     @Synchronized fun preferredInnerTube(id: String): String? = innerTube[id]
@@ -40,7 +51,13 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
 
     @Synchronized fun rejectProfile(id: String, profile: String) {
         if (profiles.size >= 256) profiles.remove(profiles.keys.first())
-        profiles[id to profile] = now() + 60_000L
+        val at = now()
+        if ((profiles[id to profile] ?: 0L) <= at) {
+            if (refusalWindowUntil <= at) recentRefusals = 0
+            recentRefusals = (recentRefusals + 1).coerceAtMost(8)
+            refusalWindowUntil = at + 45_000L
+        }
+        profiles[id to profile] = at + 60_000L
     }
 
     @Synchronized fun rejectedProfiles(id: String): Set<String> {
@@ -54,5 +71,7 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
         tracks.clear()
         profiles.clear()
         innerTube.clear()
+        recentRefusals = 0
+        refusalWindowUntil = 0L
     }
 }

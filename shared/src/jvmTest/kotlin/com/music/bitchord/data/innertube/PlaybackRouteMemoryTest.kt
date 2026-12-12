@@ -6,6 +6,22 @@ import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 
 class PlaybackRouteMemoryTest {
+    @Test fun repeatedDirectRefusalsShortenOnlyTheTemporaryHedge() {
+        var time = 1L
+        val m = PlaybackRouteMemory { time }
+        assertEquals(850L, m.hedgeDelayMs("new"))
+        m.rejectProfile("a", "WEB_REMIX__po")
+        m.rejectProfile("a", "WEB_REMIX__po")
+        assertEquals(850L, m.hedgeDelayMs("new"))
+        m.rejectProfile("a", "WEB_CREATOR__po")
+        assertEquals(200L, m.hedgeDelayMs("new"))
+        time += 45_001L
+        assertEquals(850L, m.hedgeDelayMs("new"))
+        m.confirmNewPipe("a")
+        assertEquals(150L, m.hedgeDelayMs("new"))
+        m.clear()
+        assertEquals(850L, m.hedgeDelayMs("new"))
+    }
     @Test fun confirmedInnerTubeOnlyOverridesForSameTrack() {
         var time = 1L
         val m = PlaybackRouteMemory { time }

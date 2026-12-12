@@ -165,7 +165,16 @@ object InnerTubeXResolver {
         expectSuccess = false
     }
 
+    private val visionBackoff = ShortClientBackoff { MonotonicClock.nowMs() }
+
+    fun clearClientBackoff() = visionBackoff.clear()
+
     private val logger = InnerTubeLogger { event ->
+        if (event.tag == "PlayerClientDirector" && event.message == "player request failed" &&
+            event.details["client"] == "VISIONOS" && event.details["exceptionType"] == "InnerTubeHttpException"
+        ) {
+            visionBackoff.recordFailure(Http.configuredRoute.kind.toString())
+        }
         // Keep high-value diagnostics in optimized builds, without signed URLs or account data.
         val diagnostic = event.tag in setOf("YouTubeCipherService", "PlayerClientDirector", "InnerTubeExtractor") &&
             (event.message.contains("skipped by request") || event.message.contains("cipher pass deferred") ||
@@ -263,6 +272,9 @@ object InnerTubeXResolver {
         // Premium's rung is ~256kbps; a ceiling under that couldn't keep it.
         val premiumOpus = premium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
         val startedAt = MonotonicClock.nowMs()
+        val route = Http.configuredRoute.kind.toString()
+        val temporarySkip = if (!uploaded && !premium && !requireM4a && !allowHls && preferredClient == null && visionBackoff.shouldSkip(route)) setOf("VISIONOS") else emptySet()
+        if (temporarySkip.isNotEmpty()) TrackLog.d(TAG, "VISIONOS temporarily skipped after repeated request failures", about = videoId)
         TrackLog.d(TAG, "ITX audio resolve start; library=0.11.8, route=${Http.configuredRoute.kind}, HLS=$allowHls, SABR disabled, excluded=${(excludedFor(videoId) + skipClients).size}", about = videoId)
         val stream = try {
             extractor.extract(
@@ -270,7 +282,7 @@ object InnerTubeXResolver {
             hints = ContentHints(isUploaded = true.takeIf { uploaded }, playbackClientOverrideId = preferredClient)
                 .withPremium(premiumOpus)
                 .withStreamCapabilities(allowHls = allowHls, allowSabr = false, allowBoundedRange = true),
-            excludedClients = excludedFor(videoId) + skipClients,
+            excludedClients = excludedFor(videoId) + skipClients + temporarySkip,
             audioQuality = when {
                 requireM4a -> AudioQuality.MP4
                 maxKbps <= LOW_KBPS -> AudioQuality.LOW
@@ -290,6 +302,7 @@ object InnerTubeXResolver {
             TrackLog.w(TAG, "ITX audio resolve returned no usable stream after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
             return null
         }
+        if (stream.clientName == "VISIONOS") visionBackoff.clear()
         TrackLog.d(TAG, "ITX audio resolve selected ${stream.profileId} after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
@@ -431,6 +444,7 @@ object InnerTubeXResolver {
     }
 
     fun onSessionChanged() {
+        visionBackoff.clear()
         excluded.clear()
         minted.clear()
         // A new cookie or visitor means a new player config and PoToken binding.

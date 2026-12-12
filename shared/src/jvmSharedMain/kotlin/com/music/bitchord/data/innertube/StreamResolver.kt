@@ -81,6 +81,7 @@ object StreamResolver {
         probeMemory.clear()
         newPipeCandidates.clear()
         recent.clear()
+        InnerTubeXResolver.clearClientBackoff()
     }
 
     private const val TAG = "BitChord"
@@ -482,8 +483,9 @@ object StreamResolver {
             val knownUpload = UploadedTracks.contains(videoId)
             val ordinary = !knownUpload && !premiumAudio()
             val prefer = ordinary && routeMemory.prefersNewPipe(videoId)
-            val preferred = if (prefer) tryNewPipeOnce(videoId, "preferred NewPipe", verify = false) else null
-            val early = preferred ?: if (ordinary && videoId == foregroundVideoId && !prefer) {
+            val foreground = ordinary && videoId == foregroundVideoId
+            val preferred = if (prefer && !foreground) tryNewPipeOnce(videoId, "preferred NewPipe", verify = false) else null
+            val early = preferred ?: if (foreground) {
                 raceOrdinaryPlayback(videoId, rejected)
             } else {
                 timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = ordinary) }
@@ -555,7 +557,11 @@ object StreamResolver {
     private suspend fun tryNewPipeOnce(videoId: String, label: String, verify: Boolean): Stream? {
         return try {
             val found = timed("$videoId $label") { extractStream(videoId, ::pickForQuality) }
-            if (verify && probe(found.url) != Probe.OK) null else newPipeCandidate(videoId, found)
+            if (verify) {
+                val verdict = timed("$videoId $label validation") { probe(found.url) }
+                if (verdict != Probe.OK) return null
+            }
+            newPipeCandidate(videoId, found)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LinkageError) {
@@ -579,7 +585,9 @@ object StreamResolver {
             timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = true) }
         }
         val alternate = resolverScope.async(TrackLog.about(videoId)) {
-            delay(850L)
+            val hedgeDelay = routeMemory.hedgeDelayMs(videoId)
+            TrackLog.d(TAG, "Adaptive NewPipe head start delay=${hedgeDelay}ms", about = videoId)
+            delay(hedgeDelay)
             if (videoId != foregroundVideoId || !startupHedgePermit.tryAcquire()) return@async null
             try {
                 tryNewPipeOnce(videoId, "hedged NewPipe", verify = true)

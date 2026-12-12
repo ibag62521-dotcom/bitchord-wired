@@ -4,6 +4,7 @@ import com.metrolist.innertubex.extraction.TokenProvider
 import com.metrolist.innertubex.extraction.TokenProviderCapabilities
 import com.metrolist.innertubex.extraction.strategy.PoTokenProviderKind
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.MonotonicClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -54,8 +55,11 @@ class PoTokenGenerator(
     private var webPoTokenSessionId: String? = null
     private var webPoTokenStreamingPot: String? = null
     private var webPoTokenGenerator: PoTokenMinter? = null
+    private data class TokenKey(val videoId: String, val sessionId: String, val cookie: String?)
+    private data class RecentToken(val value: PoTokenResult, val until: Long)
+    private val recentTokens = LinkedHashMap<TokenKey, RecentToken>()
 
-    suspend fun getWebClientPoToken(videoId: String, sessionId: String): PoTokenResult? {
+    suspend fun getWebClientPoToken(videoId: String, sessionId: String, cookie: String? = null): PoTokenResult? {
         val supported = available()
         TrackLog.d(TAG, "WebView state: supported=$supported, badImpl=$webViewBadImpl")
         if (!supported || webViewBadImpl) {
@@ -64,7 +68,7 @@ class PoTokenGenerator(
         }
         return try {
             withTimeout(POTOKEN_TIMEOUT_MS) {
-                getWebClientPoToken(videoId, sessionId, forceRecreate = false)
+                getWebClientPoToken(videoId, sessionId, forceRecreate = false, cookie = cookie)
             }
         } catch (e: TimeoutCancellationException) {
             TrackLog.w(TAG, "poToken generation timed out after ${POTOKEN_TIMEOUT_MS}ms; proceeding without PoToken")
@@ -93,6 +97,7 @@ class PoTokenGenerator(
             } catch (error: Exception) {
                 TrackLog.e(TAG, "PO token WebView cleanup failed type=${error::class.simpleName ?: "unknown"}")
             }
+            recentTokens.clear()
             webPoTokenGenerator = null
             webPoTokenStreamingPot = null
             webPoTokenSessionId = null
@@ -103,14 +108,22 @@ class PoTokenGenerator(
         const val POTOKEN_TIMEOUT_MS = 8_000L
     }
 
-    private suspend fun getWebClientPoToken(videoId: String, sessionId: String, forceRecreate: Boolean): PoTokenResult {
+    private suspend fun getWebClientPoToken(videoId: String, sessionId: String, forceRecreate: Boolean, cookie: String?): PoTokenResult {
+        val key = TokenKey(videoId, sessionId, cookie)
         val (poTokenGenerator, streamingPot, hasBeenRecreated) =
             webPoTokenGenLock.withLock {
                 val shouldRecreate =
                     forceRecreate || webPoTokenGenerator == null || webPoTokenGenerator!!.isExpired ||
                         webPoTokenGenerator!!.isDead ||
                         webPoTokenSessionId != sessionId
+                if (!shouldRecreate) {
+                    recentTokens[key]?.takeIf { it.until > MonotonicClock.nowMs() }?.let {
+                        TrackLog.d(TAG, "Reused recent PO token for the same session and track")
+                        return it.value
+                    }
+                }
                 if (shouldRecreate) {
+                    recentTokens.clear()
                     TrackLog.d(TAG, "Creating new PoTokenWebView (forceRecreate=$forceRecreate)")
                     webPoTokenGenerator?.close()
                     webPoTokenGenerator = null
@@ -139,14 +152,22 @@ class PoTokenGenerator(
                 throw throwable
             } else {
                 TrackLog.e(TAG, "PO-token generation failed; recreating WebView")
-                return getWebClientPoToken(videoId = videoId, sessionId = sessionId, forceRecreate = true)
+                return getWebClientPoToken(videoId = videoId, sessionId = sessionId, forceRecreate = true, cookie = cookie)
             }
         }
         TrackLog.d(TAG, "PO token generated successfully")
-        return PoTokenResult(
+        val result = PoTokenResult(
             playerRequestPoToken = streamingPot,
             streamingDataPoToken = playerPot,
         )
+        webPoTokenGenLock.withLock {
+            if (webPoTokenGenerator === poTokenGenerator && webPoTokenSessionId == sessionId && !poTokenGenerator.isDead && !poTokenGenerator.isExpired) {
+                recentTokens.entries.removeAll { it.value.until <= MonotonicClock.nowMs() }
+                if (recentTokens.size >= 16) recentTokens.remove(recentTokens.keys.first())
+                recentTokens[key] = RecentToken(result, MonotonicClock.nowMs() + 8_000L)
+            }
+        }
+        return result
     }
 
     /** This generator as InnerTubeX's token provider, for WEB_REMIX and the other BotGuard clients. */
@@ -161,7 +182,7 @@ class PoTokenGenerator(
             visitorData: String,
             cookie: String?,
         ): com.metrolist.innertubex.extraction.PoTokenResult? =
-            getWebClientPoToken(videoId, visitorData)?.let { token ->
+            getWebClientPoToken(videoId, visitorData, cookie)?.let { token ->
                 com.metrolist.innertubex.extraction.PoTokenResult(
                     playerRequestToken = token.playerRequestPoToken,
                     streamingDataToken = token.streamingDataPoToken,
