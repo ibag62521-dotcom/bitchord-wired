@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -78,6 +79,10 @@ object StreamResolver {
     }
 
     private const val TAG = "BitChord"
+    // Only hosts with a manifest-capable player opt in; downloads stay file-only.
+    @Volatile var supportsHlsPlayback: Boolean = false
+    private const val RESOLUTION_DEADLINE_MS = 90_000L
+    class ResolutionDeadlineException : IOException("Playback resolution timed out; try again")
 
     /** Past this, an extractor fetch is worth flagging rather than just noting. */
     private const val SLOW_FETCH_MS = 2000L
@@ -285,7 +290,8 @@ object StreamResolver {
         // See [rememberUnplayable] for why this is the fix for "stuck loading".
         unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
 
-        val stream = coalescedResolve(videoId)
+        val stream = withTimeoutOrNull(RESOLUTION_DEADLINE_MS) { coalescedResolve(videoId) }
+            ?: throw ResolutionDeadlineException()
 
         // The container carries no bitrate field, so this is the only place the
         // real figure is ever known.
@@ -409,7 +415,8 @@ object StreamResolver {
         // that gets discarded has not run a line, so cancelling it fires no
         // requests and leaves no half-finished deferred behind.
         val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId)
+            withTimeoutOrNull(RESOLUTION_DEADLINE_MS) { resolveUncached(videoId) }
+                ?: throw ResolutionDeadlineException()
         }
         val running = inFlight.putIfAbsent(videoId, walk)
         if (running != null) {
@@ -451,8 +458,13 @@ object StreamResolver {
                     else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: found
                 }
                 ?: run {
-                    TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
-                    timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
+                    val hls = if (supportsHlsPlayback) withTimeoutOrNull(15_000L) {
+                        tryHlsPlayback(videoId)
+                    } else null
+                    hls ?: run {
+                        TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
+                        timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
+                    }
                 }
         } catch (e: CancellationException) {
             throw e
@@ -599,6 +611,40 @@ object StreamResolver {
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
+
+    /** HLS fallback is playback-only. Keep SABR disabled until a native adapter exists. */
+    private suspend fun tryHlsPlayback(videoId: String): Stream? {
+        val found = try {
+            InnerTubeXResolver.extract(videoId, maxKbps(), premium = premiumAudio(), allowHls = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "HLS fallback failed: ${e.javaClass.simpleName}", about = videoId)
+            return null
+        } ?: return null
+        if (!found.mimeType.contains("mpegurl", ignoreCase = true)) {
+            return if (probe(found.url) == Probe.OK) Stream(found.url, found.kbps, found.mimeType, found.loudnessDb) else null
+        }
+        // Android's manifest-reopen path can recognise this suffix. Do not
+        // pass an extensionless or unvalidated playlist to a progressive source.
+        val path = found.url.toHttpUrlOrNull()?.encodedPath.orEmpty()
+        if (!path.endsWith(".m3u8", ignoreCase = true)) return null
+        val valid = try {
+            val request = okhttp3.Request.Builder().url(found.url)
+            found.headers.forEach { (name, value) -> request.header(name, value) }
+            prober.newCall(request.build()).execute().use { response ->
+                response.isSuccessful && response.body?.source()?.let { body ->
+                    body.request(7L) && body.buffer.clone().readUtf8(7L) == "#EXTM3U"
+                } == true
+            }
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "HLS manifest check failed: ${e.javaClass.simpleName}", about = videoId)
+            false
+        }
+        if (!valid) return null
+        TrackLog.d(TAG, "HLS fallback manifest verified", about = videoId)
+        return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+    }
 
     private const val INNERTUBEX_ATTEMPTS = 3
 

@@ -8,21 +8,23 @@ import kotlinx.coroutines.flow.update
 object UnplayableTracks {
     private const val TTL_MS = 10 * 60 * 1000L
     private const val MAX_ENTRIES = 500
-    private val _expiries = MutableStateFlow<Map<String, Long>>(emptyMap())
+    data class Verdict(val expiresAt: Long, val temporary: Boolean)
+    private val _expiries = MutableStateFlow<Map<String, Verdict>>(emptyMap())
     val expiries = _expiries.asStateFlow()
 
     fun mark(videoId: String, temporary: Boolean = false) {
         if (videoId.isBlank()) return
         val now = MonotonicClock.nowMs()
         _expiries.update { old ->
-            val live = old.filterValues { it > now }
-            val bounded = if (live.size >= MAX_ENTRIES) live.entries.sortedByDescending { it.value }
+            val live = old.filterValues { it.expiresAt > now }
+            if (temporary && live[videoId]?.temporary == false) return@update live
+            val bounded = if (live.size >= MAX_ENTRIES) live.entries.sortedByDescending { it.value.expiresAt }
                 .take(MAX_ENTRIES - 1).associate { it.key to it.value } else live
-            bounded + (videoId to now + (if (temporary) 60_000L else TTL_MS))
+            bounded + (videoId to Verdict(now + (if (temporary) 60_000L else TTL_MS), temporary))
         }
     }
 
-    fun remainingMs(expiry: Long?): Long = ((expiry ?: 0L) - MonotonicClock.nowMs()).coerceAtLeast(0L)
+    fun remainingMs(expiry: Verdict?): Long = ((expiry?.expiresAt ?: 0L) - MonotonicClock.nowMs()).coerceAtLeast(0L)
 
     fun clear(videoId: String) { _expiries.update { it - videoId } }
 

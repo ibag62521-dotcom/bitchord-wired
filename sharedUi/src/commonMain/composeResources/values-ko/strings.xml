@@ -290,4 +290,5 @@
     <string name="queue_selection_remove">제거</string>
     <string name="queue_add_all_to_playlist">모두 재생목록에 추가</string>
     <string name="track_not_playable">재생 불가</string>
+    <string name="track_temporarily_unavailable">일시적 재생 불가</string>
 </resources>
