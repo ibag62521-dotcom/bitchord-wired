@@ -1108,7 +1108,7 @@ object StreamResolver {
      * [PlayerClient.forStreamUrl] — so this tests the request that matters
      * rather than a more favourable version of it.
      */
-    private fun probe(url: String): Probe {
+    private suspend fun probe(url: String): Probe {
         val length = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -1130,41 +1130,64 @@ object StreamResolver {
             return Probe.OK
         }
         sentHeaders.forEach { (name, value) -> builder.header(name, value) }
-        val requestStart = MonotonicClock.nowMs()
-        return try {
-            prober.newCall(builder.build()).execute().use { response ->
-                val headersAt = MonotonicClock.nowMs()
-                val contentType = response.header("Content-Type")
-                val verdict = when {
-                    response.code in REFUSAL_CODES -> Probe.REFUSED
-                    response.code !in 200..299 -> Probe.UNREACHABLE
-                    // A refusal dressed as a success: an error page, or the
-                    // consent/captcha interstitial, rather than audio.
-                    contentType?.startsWith("audio/") != true -> Probe.REFUSED
-                    // Headers can arrive long before a body that never does —
-                    // exactly the shaping this whole path exists to sidestep.
-                    // Insisting on the bytes is the point: a trickle that
-                    // yields its first byte and stalls is a failure too.
-                    response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
-                    else -> Probe.OK
+        val queuedAt = MonotonicClock.nowMs()
+        return probeMemory.withRequest(probeKey) { flight ->
+            if (!probeMemory.isCurrent(probeKey, flight) ||
+                InnerTubeXResolver.sessionGeneration.value.toLong() != probeKey.session) {
+                return@withRequest Probe.UNREACHABLE
+            }
+            // Another caller may have completed the exact same full probe
+            // while this caller was waiting for its turn.
+            if (probeMemory.contains(probeKey)) {
+                TrackLog.d(TAG, "Reused concurrent successful media validation after ${MonotonicClock.nowMs() - queuedAt}ms")
+                return@withRequest Probe.OK
+            }
+            val requestStart = MonotonicClock.nowMs()
+            val verdict = try {
+                prober.newCall(builder.build()).execute().use { response ->
+                    val headersAt = MonotonicClock.nowMs()
+                    val contentType = response.header("Content-Type")
+                    val verdict = when {
+                        response.code in REFUSAL_CODES -> Probe.REFUSED
+                        response.code !in 200..299 -> Probe.UNREACHABLE
+                        // A refusal dressed as a success: an error page, or the
+                        // consent/captcha interstitial, rather than audio.
+                        contentType?.startsWith("audio/") != true -> Probe.REFUSED
+                        // Headers can arrive long before a body that never does —
+                        // exactly the shaping this whole path exists to sidestep.
+                        // Insisting on the bytes is the point: a trickle that
+                        // yields its first byte and stalls is a failure too.
+                        response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
+                        else -> Probe.OK
+                    }
+                    // Measure the two phases independently without shortening the
+                    // range, byte check, timeout, or changing the network route.
+                    TrackLog.d(TAG, "TIMING strict media validation headers=${headersAt - requestStart}ms body=${MonotonicClock.nowMs() - headersAt}ms verdict=$verdict")
+                    if (verdict != Probe.OK) {
+                        TrackLog.w(
+                            TAG,
+                            "probe $verdict: HTTP ${response.code} type=$contentType " +
+                                "range=$range ${describeMediaUrl(url)} " +
+                                "sent=${sentHeaders.keys.sorted()}",
+                        )
+                    }
+                    verdict
                 }
-                if (verdict == Probe.OK) probeMemory.record(probeKey)
-                // Measure the two phases independently without shortening the
-                // range, byte check, timeout, or changing the network route.
-                TrackLog.d(TAG, "TIMING strict media validation headers=${headersAt - requestStart}ms body=${MonotonicClock.nowMs() - headersAt}ms verdict=$verdict")
-                if (verdict != Probe.OK) {
-                    TrackLog.w(
-                        TAG,
-                        "probe $verdict: HTTP ${response.code} type=$contentType " +
-                            "range=$range ${describeMediaUrl(url)} " +
-                            "sent=${sentHeaders.keys.sorted()}",
-                    )
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                TrackLog.w(TAG, "probe failed: ${e.message}")
+                Probe.UNREACHABLE
+            }
+            TrackLog.d(TAG, "TIMING strict media validation total=${MonotonicClock.nowMs() - requestStart}ms queue=${requestStart - queuedAt}ms verdict=$verdict")
+            if (InnerTubeXResolver.sessionGeneration.value.toLong() != probeKey.session ||
+                !probeMemory.isCurrent(probeKey, flight)) {
+                Probe.UNREACHABLE
+            } else if (verdict == Probe.OK && !probeMemory.recordIfCurrent(probeKey, flight)) {
+                Probe.UNREACHABLE
+            } else {
                 verdict
             }
-        } catch (e: Exception) {
-            TrackLog.w(TAG, "probe failed: ${e.message}")
-            Probe.UNREACHABLE
         }
     }
 
