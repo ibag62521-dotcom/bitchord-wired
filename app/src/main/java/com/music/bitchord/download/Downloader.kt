@@ -260,6 +260,41 @@ object Downloader {
      * @param statedCodec what the source called it, which only breaks the tie
      *   for an ID3-prefixed file. The bytes decide everything else.
      */
+    internal enum class PlaybackOpening { READABLE, REFUSED, UNAVAILABLE }
+
+    private val playbackOpeningClient by lazy {
+        Http.client.newBuilder().callTimeout(6, java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+
+    /** Check the actual stream, not just the catalogue's claim. No URL or headers are logged. */
+    internal suspend fun checkPlaybackOpening(url: String, headers: Map<String, String>, manifest: Boolean): PlaybackOpening =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder().url(url).apply {
+                    if (!manifest) header("Range", "bytes=0-4095")
+                    headers.forEach { (name, value) -> header(name, value) }
+                }.build()
+                playbackOpeningClient.newCall(request).awaitResponse().use { response ->
+                    if (response.code in setOf(401, 403, 404, 410)) return@use PlaybackOpening.REFUSED
+                    if (!response.isSuccessful) return@use PlaybackOpening.UNAVAILABLE
+                    val type = response.header("Content-Type").orEmpty().lowercase()
+                    if (type.startsWith("text/html") || type.contains("json")) return@use PlaybackOpening.UNAVAILABLE
+                    val body = response.body?.source() ?: return@use PlaybackOpening.UNAVAILABLE
+                    if (!body.request(7L)) return@use PlaybackOpening.UNAVAILABLE
+                    val head = body.buffer.clone().readUtf8(minOf(body.buffer.size, 128L))
+                    if (manifest) {
+                        if (head.trimStart().startsWith("#EXTM3U") || head.contains("<MPD") || head.startsWith("<?xml")) PlaybackOpening.READABLE
+                        else PlaybackOpening.UNAVAILABLE
+                    } else if (head.trimStart().startsWith("<html", ignoreCase = true)) PlaybackOpening.UNAVAILABLE
+                    else PlaybackOpening.READABLE
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                PlaybackOpening.UNAVAILABLE
+            }
+        }
+
     internal suspend fun probe(
         url: String,
         headers: Map<String, String>,
