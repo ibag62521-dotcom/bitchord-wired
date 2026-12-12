@@ -59,7 +59,10 @@ import java.util.concurrent.TimeUnit
  *
  *  3. **Whether the URL is real.** A URL can be dead on arrival for reasons no
  *     amount of care predicts, so nothing is handed to the player, or cached,
- *     until bytes have been fetched from it. See [probe].
+ *     until bytes have been fetched from it on the ordinary path. Inconclusive
+ *     NewPipe probes can be tried only as a last resort, never ahead of a
+ *     verified route. Live streams and known uploads retain their own rules.
+ *     See [probe].
  */
 object StreamResolver {
     /** The bitrate ceiling in force — the phone's quality setting for the connection it is on. */
@@ -299,8 +302,9 @@ object StreamResolver {
     private const val EXTRACTOR_TIMEOUT_SECONDS = 5L
 
     /**
-     * @return a directly streamable URL that has been proven to serve bytes,
-     *   or throws with a reason worth showing.
+     * @return a stream URL, preferring a verified route. An inconclusive
+     * NewPipe candidate is allowed only as a last resort; live streams and
+     * known uploads retain their existing exceptions.
      *
      * Results are held briefly — see [recent]. Resolving is the slow part of
      * starting a track, and ExoPlayer asks again for every re-open: each seek
@@ -481,13 +485,14 @@ object StreamResolver {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
             val rejected = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val newPipeFallback = NewPipePlaybackFallback()
             val knownUpload = UploadedTracks.contains(videoId)
             val ordinary = !knownUpload && !premiumAudio()
             val prefer = ordinary && routeMemory.prefersNewPipe(videoId)
             val foreground = ordinary && videoId == foregroundVideoId
-            val preferred = if (prefer && !foreground) tryNewPipeOnce(videoId, "preferred NewPipe", verify = false) else null
+            val preferred = if (prefer && !foreground) tryNewPipeOnce(videoId, "preferred NewPipe", newPipeFallback, allowLive = true) else null
             val early = preferred ?: if (foreground) {
-                raceOrdinaryPlayback(videoId, rejected)
+                raceOrdinaryPlayback(videoId, rejected, newPipeFallback)
             } else {
                 timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = ordinary) }
             }
@@ -496,14 +501,14 @@ object StreamResolver {
                 else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: early
             } else {
                 // A known-good file route gets a turn before another long HLS client walk.
-                val file = tryNewPipeOnce(videoId, "NewPipe before HLS", verify = false)
+                val file = tryNewPipeOnce(videoId, "NewPipe before HLS", newPipeFallback, allowLive = true)
                 file ?: run {
                     val upload = if (ordinary && !Innertube.cookie.isNullOrBlank() && rejected.isNotEmpty()) {
                         askAsUpload(videoId, maxKbps(), false)
                     } else null
                     upload ?: (if (supportsHlsPlayback) withTimeoutOrNull(15_000L) {
                         tryHlsPlayback(videoId, rejected.toSet())
-                    } else null) ?: newPipeCandidate(videoId, timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) })
+                    } else null) ?: finishNewPipePlayback(videoId, newPipeFallback)
                 }
             }
         } catch (e: CancellationException) {
@@ -555,14 +560,85 @@ object StreamResolver {
         return stream
     }
 
-    private suspend fun tryNewPipeOnce(videoId: String, label: String, verify: Boolean): Stream? {
+    /**
+     * Keep uncertain candidates local to this resolution. A timeout or transient
+     * server failure is not proof of unplayability, but an explicit refusal must
+     * not win over a working route or later reappear as an uncertain candidate.
+     */
+    private class NewPipePlaybackFallback {
+        private val inconclusive = LinkedHashMap<String, Stream>()
+        private val refused = HashSet<String>()
+
+        @Synchronized fun record(stream: Stream, verdict: Probe) {
+            when (verdict) {
+                Probe.OK -> {
+                    refused.remove(stream.url)
+                    inconclusive.remove(stream.url)
+                }
+                Probe.REFUSED -> {
+                    refused.add(stream.url)
+                    inconclusive.remove(stream.url)
+                }
+                Probe.UNREACHABLE -> if (stream.url !in refused) {
+                    inconclusive.remove(stream.url)
+                    inconclusive[stream.url] = stream
+                }
+            }
+        }
+
+        @Synchronized fun lastResort(): Stream? = inconclusive.values.lastOrNull()
+    }
+
+    private suspend fun validateNewPipePlayback(
+        videoId: String,
+        label: String,
+        found: Stream,
+        fallback: NewPipePlaybackFallback,
+        allowLive: Boolean,
+    ): Stream? {
+        // The existing live/HLS path is intentionally separate: a live window
+        // need not satisfy a finite-file byte-range probe.
+        if (allowLive && isLiveUrl(found.url)) return found
+        val verdict = timed("$videoId $label validation") { probe(found.url) }
+        fallback.record(found, verdict)
+        if (verdict == Probe.OK) return found
+        TrackLog.w(TAG, "$label validation $verdict; trying remaining routes", about = videoId)
+        return null
+    }
+
+    private suspend fun finishNewPipePlayback(videoId: String, fallback: NewPipePlaybackFallback): Stream {
+        val stream = try {
+            timed("$videoId newPipeStream") {
+                newPipeStream(
+                    videoId,
+                    validate = { found ->
+                        validateNewPipePlayback(videoId, "final NewPipe", found, fallback, allowLive = true)
+                            ?: throw IOException("NewPipe stream did not pass validation")
+                    },
+                    select = ::pickForQuality,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (permanentReason(e) != null) throw e
+            fallback.lastResort()?.also {
+                TrackLog.w(TAG, "No verified route; trying inconclusive NewPipe stream as last resort", about = videoId)
+            } ?: throw e
+        }
+        return newPipeCandidate(videoId, stream)
+    }
+
+    private suspend fun tryNewPipeOnce(
+        videoId: String,
+        label: String,
+        fallback: NewPipePlaybackFallback,
+        allowLive: Boolean = false,
+    ): Stream? {
         return try {
             val found = timed("$videoId $label") { extractStream(videoId, ::pickForQuality) }
-            if (verify) {
-                val verdict = timed("$videoId $label validation") { probe(found.url) }
-                if (verdict != Probe.OK) return null
-            }
-            newPipeCandidate(videoId, found)
+            val verified = validateNewPipePlayback(videoId, label, found, fallback, allowLive) ?: return null
+            newPipeCandidate(videoId, verified)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LinkageError) {
@@ -581,7 +657,11 @@ object StreamResolver {
      * HTTP calls cannot join instantly on cancellation. Cancel both on exit; the
      * semaphore stays held until any blocking extraction actually unwinds.
      */
-    private suspend fun raceOrdinaryPlayback(videoId: String, rejected: MutableSet<String>): Stream? {
+    private suspend fun raceOrdinaryPlayback(
+        videoId: String,
+        rejected: MutableSet<String>,
+        fallback: NewPipePlaybackFallback,
+    ): Stream? {
         // A definitive miss must not spend the rest of the head-start timer.
         // A successful direct leg still wins only after its full probe.
         val directMiss = CompletableDeferred<Unit>()
@@ -598,7 +678,7 @@ object StreamResolver {
             }
             if (videoId != foregroundVideoId || !startupHedgePermit.tryAcquire()) return@async null
             try {
-                tryNewPipeOnce(videoId, "hedged NewPipe", verify = true)
+                tryNewPipeOnce(videoId, "hedged NewPipe", fallback)
             } finally {
                 startupHedgePermit.release()
             }
@@ -1147,7 +1227,8 @@ object StreamResolver {
             ?: return
         if (newPipeCandidates.remove(videoId, url)) routeMemory.rejectNewPipe(videoId)
         else routeMemory.forgetInnerTube(videoId)
-        recent.remove(videoId)
+        // A late failure from an old stream must not evict its replacement.
+        recent[videoId]?.takeIf { it.url == url }?.let { recent.remove(videoId, it) }
     }
 
     // ---- Failsafe -----------------------------------------------------------
@@ -1175,13 +1256,15 @@ object StreamResolver {
      */
     private suspend fun newPipeStream(
         videoId: String,
+        validate: (suspend (Stream) -> Stream)? = null,
         select: (List<Pair<Int, AudioStream>>) -> AudioStream?,
     ): Stream {
         var failure: Exception? = null
         repeat(EXTRACTION_ATTEMPTS) { attempt ->
             if (attempt > 0) delay(EXTRACTION_RETRY_MS * attempt)
             try {
-                return extractStream(videoId, select)
+                val found = extractStream(videoId, select)
+                return if (validate != null) validate(found) else found
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LinkageError) {
@@ -1412,9 +1495,10 @@ object StreamResolver {
     private class Resolved(val url: String, val at: Long)
 
     /**
-     * Stream URLs already resolved, by videoId — and, since [resolve] only ever
-     * stores one that has served bytes, already known good rather than merely
-     * recent.
+     * Stream URLs already resolved, by videoId. Normally verified; a last-resort
+     * inconclusive candidate is pinned too so subsequent range reads do not
+     * splice another rendition into the same cache entry. Playback refusal
+     * invalidates that URL via [onPlaybackRefused].
      *
      * Google issues them with several hours of validity, so the ceiling here is
      * chosen for a different reason: a URL is tied to the playback session that
