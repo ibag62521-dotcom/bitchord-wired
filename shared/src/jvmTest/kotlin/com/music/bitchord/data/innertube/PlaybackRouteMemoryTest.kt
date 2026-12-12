@@ -6,6 +6,19 @@ import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 
 class PlaybackRouteMemoryTest {
+    @Test fun confirmedInnerTubeOnlyOverridesForSameTrack() {
+        var time = 1L
+        val m = PlaybackRouteMemory { time }
+        m.confirmNewPipe("a")
+        m.confirmInnerTube("b", "WEB_REMIX__po")
+        assertEquals("WEB_REMIX", m.preferredInnerTube("b"))
+        assertFalse(m.prefersNewPipe("b"))
+        assertTrue(m.prefersNewPipe("a"))
+        m.rejectProfile("b", "WEB_REMIX__po")
+        assertEquals(null, m.preferredInnerTube("b"))
+        time += 60_001L
+        assertEquals(null, m.preferredInnerTube("b"))
+    }
     @Test fun confirmedPlaybackPrefersNewPipeTemporarily() {
         var time = 1L
         val m = PlaybackRouteMemory { time }

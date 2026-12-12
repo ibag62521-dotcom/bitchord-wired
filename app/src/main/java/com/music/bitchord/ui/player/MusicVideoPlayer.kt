@@ -112,6 +112,7 @@ object MusicVideoEngine {
     private var syncJob: Job? = null
     private var releaseJob: Job? = null
     private var bufferingSinceMs: Long? = null
+    private var lastBufferCorrectionMs = 0L
     private var catchUpAttempted = false
     private var pausedSeekPositionMs: Long? = null
 
@@ -235,6 +236,19 @@ object MusicVideoEngine {
                 if (playbackState == Player.STATE_READY && startedAt != null) {
                     val durationMs = SystemClock.elapsedRealtime() - startedAt
                     logVideoTiming("buffering ended durationMs=$durationMs")
+                    // Correct a meaningful new lag once per buffering episode, not on each sync tick.
+                    val audio = controller
+                    val exo = player
+                    if (audio != null && exo != null && audio.isPlaying &&
+                        audio.currentMediaItem?.toSong()?.videoId == loadedId &&
+                        audio.currentPosition - exo.currentPosition > 500L &&
+                        SystemClock.elapsedRealtime() - lastBufferCorrectionMs > 3_000L &&
+                        exo.bufferedPosition >= audio.currentPosition + 500L
+                    ) {
+                        lastBufferCorrectionMs = SystemClock.elapsedRealtime()
+                        catchUpAttempted = true
+                        seek(exo, audio.currentPosition, reason = "buffer_recovery")
+                    }
                 }
             }
         }
@@ -420,6 +434,17 @@ object MusicVideoEngine {
         val cap = capFor(videoId)
         loadedCap = cap
         loadJob = scope.launch {
+            // A video surface must not compete with the first audio fetch.
+            // Paused preview and explicit seeks still load; track change cancels this job.
+            val audioHeadStartUntil = SystemClock.elapsedRealtime() + 8_000L
+            while (SystemClock.elapsedRealtime() < audioHeadStartUntil && loadedId == videoId &&
+                controller?.currentMediaItem?.toSong()?.videoId == videoId &&
+                controller?.playWhenReady == true && controller?.isPlaying == false &&
+                controller?.playbackState in setOf(Player.STATE_IDLE, Player.STATE_BUFFERING, Player.STATE_READY)
+            ) {
+                delay(100L)
+            }
+            if (loadedId != videoId || controller?.currentMediaItem?.toSong()?.videoId != videoId) return@launch
             val stream = try {
                 cachedStream(videoId, cap)
                     ?: resolve(videoId, cap)?.also { streams[videoId] = Triple(it, cap, System.currentTimeMillis()) }
@@ -481,6 +506,7 @@ object MusicVideoEngine {
         loadedId = null
         loadedProfile = null
         bufferingSinceMs = null
+        lastBufferCorrectionMs = 0L
         catchUpAttempted = false
         pausedSeekPositionMs = null
         _shownVideoId.value = null

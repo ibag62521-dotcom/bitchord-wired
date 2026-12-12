@@ -133,6 +133,8 @@ class PoTokenGenerator(
         val playerPot = try {
             poTokenGenerator.generatePoToken(videoId)
         } catch (throwable: Throwable) {
+            // A superseded audio/video request must not close a healthy shared WebView.
+            if (throwable is CancellationException) throw throwable
             if (hasBeenRecreated) {
                 throw throwable
             } else {
