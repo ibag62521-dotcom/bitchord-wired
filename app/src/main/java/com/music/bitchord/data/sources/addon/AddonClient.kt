@@ -73,6 +73,15 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
     private val gatewayRetryAt = AtomicLong(0L)
     private val authenticationRetryAt = AtomicLong(0L)
 
+    /** Skip automatic playback searches before even fetching their cached manifests. */
+    fun playbackCoolingDown(): Boolean {
+        val now = System.nanoTime()
+        val auth = authenticationRetryAt.get()
+        val gateway = gatewayRetryAt.get()
+        return (auth != 0L && auth - now > 0L) || (gateway != 0L && gateway - now > 0L) ||
+            quietUntilMs - System.currentTimeMillis() > FAST_RETRY_MAX_MS
+    }
+
     /**
      * Whether this addon only answers the genuine app, so every request has to
      * carry [AddonAuth]'s token and proof.
@@ -527,6 +536,9 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * was unavailable or handed out a URL that did not work.
      */
     fun clearCompletedTrackCalls() {
+        // An explicit retry may follow a renewed session or restored backend.
+        authenticationRetryAt.set(0L)
+        gatewayRetryAt.set(0L)
         searches.clearCompleted()
         streams.clearCompleted()
     }

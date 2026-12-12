@@ -47,14 +47,22 @@ object SourceResolver {
     private const val TAG = "BitChord"
     private data class RefusedCopy(val source: String, val target: TrackMatcher.Target)
     private val refusedCopies = ConcurrentHashMap<RefusedCopy, Long>()
+    private data class OpeningKey(val source: String, val url: String, val headers: Map<String, String>, val manifest: Boolean)
+    private val readableOpenings = ConcurrentHashMap<OpeningKey, Long>()
 
     private fun copyRefused(source: MusicSource, target: TrackMatcher.Target): Boolean =
         (refusedCopies[RefusedCopy(source.configId, target)] ?: 0L) > MonotonicClock.nowMs()
 
     private suspend fun readableForPlayback(source: MusicSource, target: TrackMatcher.Target, stream: SourceStream): SourceStream? {
         if (copyRefused(source, target)) return null
-        val result = Downloader.checkPlaybackOpening(stream.url, stream.headers, StreamContainer.isManifest(stream.url))
-        if (result == Downloader.PlaybackOpening.READABLE) return stream
+        val key = OpeningKey(source.configId, stream.url, stream.headers.toMap(), StreamContainer.isManifest(stream.url))
+        if ((readableOpenings[key] ?: 0L) > MonotonicClock.nowMs()) return stream
+        val result = Downloader.checkPlaybackOpening(stream.url, stream.headers, key.manifest)
+        if (result == Downloader.PlaybackOpening.READABLE) {
+            if (readableOpenings.size >= 64) readableOpenings.clear()
+            readableOpenings[key] = MonotonicClock.nowMs() + 5_000L
+            return stream
+        }
         if (result == Downloader.PlaybackOpening.REFUSED) {
             if (refusedCopies.size >= 256) refusedCopies.clear()
             refusedCopies[RefusedCopy(source.configId, target)] = MonotonicClock.nowMs() + 60_000L
