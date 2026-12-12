@@ -76,6 +76,7 @@ object StreamResolver {
      */
     fun forgetResolved() {
         routeMemory.clear()
+        probeMemory.clear()
         newPipeCandidates.clear()
         recent.clear()
     }
@@ -83,10 +84,15 @@ object StreamResolver {
     private const val TAG = "BitChord"
     private val routeMemory = PlaybackRouteMemory { MonotonicClock.nowMs() }
     private val newPipeCandidates = ConcurrentHashMap<String, String>()
+    private val probeMemory = SuccessfulProbeMemory { MonotonicClock.nowMs() }
 
     /** Learn from audible playback, not from an extracted URL alone. */
     fun onPlaybackStarted(videoId: String, url: String) {
-        if (newPipeCandidates[videoId] == url) routeMemory.confirmNewPipe(videoId)
+        if (newPipeCandidates[videoId] == url) {
+            routeMemory.confirmNewPipe(videoId)
+        } else {
+            InnerTubeXResolver.profileFor(url)?.let { routeMemory.confirmInnerTube(videoId, it) }
+        }
     }
 
     private fun newPipeCandidate(videoId: String, stream: Stream): Stream {
@@ -395,6 +401,7 @@ object StreamResolver {
      */
     fun onSessionChanged() {
         routeMemory.clear()
+        probeMemory.clear()
         newPipeCandidates.clear()
         com.music.bitchord.data.UnplayableTracks.clearAll()
         InnerTubeXResolver.onSessionChanged()
@@ -567,6 +574,20 @@ object StreamResolver {
     ): Stream? {
         val skip = mutableSetOf<String>()
         if (!uploaded && playbackRejected != null) skip += routeMemory.rejectedProfiles(videoId)
+        val preferredClient = if (!uploaded && !requireM4a && !premiumAudio() && playbackRejected != null) {
+            routeMemory.preferredInnerTube(videoId)?.takeUnless { it in skip }
+        } else null
+        // A confirmed client is an optional single attempt, never the sole route.
+        if (preferredClient != null) {
+            val preferred = try {
+                InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a, uploaded, premiumAudio(), preferredClient = preferredClient)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+            if (preferred != null && probe(preferred.url) == Probe.OK) {
+                TrackLog.d(TAG, "Confirmed client ${preferred.profileId} resolved playback", about = videoId)
+                return Stream(preferred.url, preferred.kbps, preferred.mimeType, preferred.loudnessDb)
+            }
+            routeMemory.forgetInnerTube(videoId)
+        }
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
             val found = try {
                 InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a, uploaded, premiumAudio())
@@ -965,13 +986,18 @@ object StreamResolver {
         val builder = okhttp3.Request.Builder().url(url)
             .header("Range", range)
         val sentHeaders = mediaHeadersFor(url)
+        val probeKey = SuccessfulProbeMemory.Key(url, range, sentHeaders.toMap(), InnerTubeXResolver.sessionGeneration.value)
+        if (probeMemory.contains(probeKey)) {
+            TrackLog.d(TAG, "Reused recent successful media validation")
+            return Probe.OK
+        }
         sentHeaders.forEach { (name, value) -> builder.header(name, value) }
         return try {
             prober.newCall(builder.build()).execute().use { response ->
                 val contentType = response.header("Content-Type")
                 val verdict = when {
                     response.code in REFUSAL_CODES -> Probe.REFUSED
-                    response.code !in 200..299 && response.code != 416 -> Probe.UNREACHABLE
+                    response.code !in 200..299 -> Probe.UNREACHABLE
                     // A refusal dressed as a success: an error page, or the
                     // consent/captcha interstitial, rather than audio.
                     contentType?.startsWith("audio/") != true -> Probe.REFUSED
@@ -982,6 +1008,7 @@ object StreamResolver {
                     response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
                     else -> Probe.OK
                 }
+                if (verdict == Probe.OK) probeMemory.record(probeKey)
                 if (verdict != Probe.OK) {
                     TrackLog.w(
                         TAG,
@@ -1045,6 +1072,7 @@ object StreamResolver {
      */
     fun onPlaybackRefused(url: String, responseCode: Int) {
         if (responseCode !in REFUSAL_CODES) return
+        probeMemory.forgetUrl(url)
         // Only googlevideo's URLs say anything about the client that minted
         // them. A module's stream URL answering 404 is that server's business,
         // and must not bench a YouTube client.
@@ -1055,6 +1083,7 @@ object StreamResolver {
             ?: recent.entries.firstOrNull { it.value.url == url }?.key
             ?: return
         if (newPipeCandidates.remove(videoId, url)) routeMemory.rejectNewPipe(videoId)
+        else routeMemory.forgetInnerTube(videoId)
         recent.remove(videoId)
     }
 

@@ -5,16 +5,33 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
     private var preferUntil = 0L
     private val tracks = LinkedHashMap<String, Long>()
     private val profiles = LinkedHashMap<Pair<String, String>, Long>()
+    private val innerTube = LinkedHashMap<String, Pair<String, Long>>()
+
+    @Synchronized fun confirmInnerTube(id: String, profile: String) {
+        // These are ordinary direct audio clients with a catalog override.
+        val client = profile.substringBefore("__")
+        if (client !in setOf("WEB_REMIX", "WEB_CREATOR")) return
+        if (innerTube.size >= 128) innerTube.remove(innerTube.keys.first())
+        innerTube[id] = profile to (now() + 60_000L)
+        tracks.remove(id)
+    }
+
+    @Synchronized fun preferredInnerTube(id: String): String? = innerTube[id]
+        ?.takeIf { it.second > now() && it.first !in rejectedProfiles(id) }
+        ?.first?.substringBefore("__")
+
+    @Synchronized fun forgetInnerTube(id: String) { innerTube.remove(id) }
 
     @Synchronized fun confirmNewPipe(id: String) {
         val t = now()
+        innerTube.remove(id)
         if ((tracks[id] ?: 0L) <= t && preferUntil <= t) preferUntil = t + 60_000L
         if (tracks.size >= 128) tracks.remove(tracks.keys.first())
         tracks[id] = t + 300_000L
     }
 
     @Synchronized fun prefersNewPipe(id: String): Boolean =
-        (tracks[id] ?: 0L) > now() || preferUntil > now()
+        preferredInnerTube(id) == null && ((tracks[id] ?: 0L) > now() || preferUntil > now())
 
     @Synchronized fun rejectNewPipe(id: String) {
         tracks.remove(id)
@@ -36,5 +53,6 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
         preferUntil = 0L
         tracks.clear()
         profiles.clear()
+        innerTube.clear()
     }
 }

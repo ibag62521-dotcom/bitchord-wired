@@ -255,6 +255,7 @@ object InnerTubeXResolver {
         uploaded: Boolean = false,
         premium: Boolean = false,
         allowHls: Boolean = false,
+        preferredClient: String? = null,
     ): Extracted? {
         innerTube.cookie = Innertube.cookie
         innerTube.visitorData = Innertube.ensureVisitorData()
@@ -266,7 +267,7 @@ object InnerTubeXResolver {
         val stream = try {
             extractor.extract(
             videoId = videoId,
-            hints = ContentHints(isUploaded = true.takeIf { uploaded })
+            hints = ContentHints(isUploaded = true.takeIf { uploaded }, playbackClientOverrideId = preferredClient)
                 .withPremium(premiumOpus)
                 .withStreamCapabilities(allowHls = allowHls, allowSabr = false, allowBoundedRange = true),
             excludedClients = excludedFor(videoId) + skipClients,
@@ -408,6 +409,8 @@ object InnerTubeXResolver {
 
     /** Headers the media fetch for [url] must carry, when InnerTubeX minted it. */
     fun headersFor(url: String): Map<String, String>? = minted[url]?.headers
+
+    fun profileFor(url: String): String? = minted[url]?.profileId
 
     /**
      * Records that googlevideo refused [url] mid-playback.
