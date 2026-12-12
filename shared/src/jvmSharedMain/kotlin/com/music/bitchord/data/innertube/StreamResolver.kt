@@ -12,8 +12,12 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +48,7 @@ import org.schabi.newpipe.extractor.stream.StreamType
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Turns a videoId into a URL ExoPlayer can actually stream.
@@ -490,7 +495,10 @@ object StreamResolver {
             val ordinary = !knownUpload && !premiumAudio()
             val prefer = ordinary && routeMemory.prefersNewPipe(videoId)
             val foreground = ordinary && videoId == foregroundVideoId
-            val preferred = if (prefer && !foreground) tryNewPipeOnce(videoId, "preferred NewPipe", newPipeFallback, allowLive = true) else null
+            val preferred = if (prefer && !foreground) {
+                tryNewPipeOnce(videoId, "preferred NewPipe", newPipeFallback, allowLive = true)
+                    ?.let { newPipeCandidate(videoId, it) }
+            } else null
             val early = preferred ?: if (foreground) {
                 raceOrdinaryPlayback(videoId, rejected, newPipeFallback)
             } else {
@@ -502,6 +510,7 @@ object StreamResolver {
             } else {
                 // A known-good file route gets a turn before another long HLS client walk.
                 val file = tryNewPipeOnce(videoId, "NewPipe before HLS", newPipeFallback, allowLive = true)
+                    ?.let { newPipeCandidate(videoId, it) }
                 file ?: run {
                     val upload = if (ordinary && !Innertube.cookie.isNullOrBlank() && rejected.isNotEmpty()) {
                         askAsUpload(videoId, maxKbps(), false)
@@ -637,8 +646,7 @@ object StreamResolver {
     ): Stream? {
         return try {
             val found = timed("$videoId $label") { extractStream(videoId, ::pickForQuality) }
-            val verified = validateNewPipePlayback(videoId, label, found, fallback, allowLive) ?: return null
-            newPipeCandidate(videoId, verified)
+            validateNewPipePlayback(videoId, label, found, fallback, allowLive)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LinkageError) {
@@ -664,33 +672,50 @@ object StreamResolver {
     ): Stream? {
         // A definitive miss must not spend the rest of the head-start timer.
         // A successful direct leg still wins only after its full probe.
-        val directMiss = CompletableDeferred<Unit>()
+        val directFinished = CompletableDeferred<Boolean>()
         val direct = resolverScope.async(TrackLog.about(videoId)) {
-            timed("$videoId InnerTubeX") {
-                innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = true)
-            }.also { if (it == null) directMiss.complete(Unit) }
+            var verified = false
+            try {
+                val stream = timed("$videoId InnerTubeX") {
+                    innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = true)
+                }
+                currentCoroutineContext().ensureActive()
+                verified = stream != null
+                stream
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LinkageError) {
+                TrackLog.w(TAG, "InnerTubeX unavailable during race: ${e.javaClass.simpleName}", about = videoId)
+                null
+            } catch (e: Exception) {
+                TrackLog.w(TAG, "InnerTubeX failed during race: ${e.javaClass.simpleName}", about = videoId)
+                null
+            } finally {
+                directFinished.complete(verified)
+            }
         }
         val alternate = resolverScope.async(TrackLog.about(videoId)) {
             val hedgeDelay = routeMemory.hedgeDelayMs(videoId)
             TrackLog.d(TAG, "Adaptive NewPipe head start delay=${hedgeDelay}ms", about = videoId)
-            if (withTimeoutOrNull(hedgeDelay) { directMiss.await() } != null) {
-                TrackLog.d(TAG, "InnerTubeX miss; releasing NewPipe head-start wait", about = videoId)
+            when (withTimeoutOrNull(hedgeDelay) { directFinished.await() }) {
+                true -> return@async null
+                false -> TrackLog.d(TAG, "InnerTubeX miss; releasing NewPipe head-start wait", about = videoId)
+                null -> Unit
             }
+            if (direct.isCompleted && directFinished.await()) return@async null
             if (videoId != foregroundVideoId || !startupHedgePermit.tryAcquire()) return@async null
             try {
+                currentCoroutineContext().ensureActive()
+                if (direct.isCompleted && directFinished.await()) return@async null
                 tryNewPipeOnce(videoId, "hedged NewPipe", fallback)
             } finally {
                 startupHedgePermit.release()
             }
         }
-        return try {
-            select {
-                direct.onAwait { found -> found ?: alternate.await() }
-                alternate.onAwait { found -> found ?: direct.await() }
-            }
-        } finally {
-            direct.cancel()
-            alternate.cancel()
+        val winner = firstVerifiedPlayback(direct, alternate) ?: return null
+        return when (winner.route) {
+            PlaybackRaceRoute.DIRECT -> winner.value
+            PlaybackRaceRoute.ALTERNATE -> newPipeCandidate(videoId, winner.value)
         }
     }
 
@@ -1144,7 +1169,7 @@ object StreamResolver {
             }
             val requestStart = MonotonicClock.nowMs()
             val verdict = try {
-                prober.newCall(builder.build()).execute().use { response ->
+                cancellableProbe(builder.build()) { response ->
                     val headersAt = MonotonicClock.nowMs()
                     val contentType = response.header("Content-Type")
                     val verdict = when {
@@ -1176,9 +1201,11 @@ object StreamResolver {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 TrackLog.w(TAG, "probe failed: ${e.message}")
                 Probe.UNREACHABLE
             }
+            currentCoroutineContext().ensureActive()
             TrackLog.d(TAG, "TIMING strict media validation total=${MonotonicClock.nowMs() - requestStart}ms queue=${requestStart - queuedAt}ms verdict=$verdict")
             if (InnerTubeXResolver.sessionGeneration.value.toLong() != probeKey.session ||
                 !probeMemory.isCurrent(probeKey, flight)) {
@@ -1188,6 +1215,33 @@ object StreamResolver {
             } else {
                 verdict
             }
+        }
+    }
+
+    /**
+     * Keep the same synchronous OkHttp client and complete byte validation,
+     * but let a losing race cancel its own network call. The watcher is a child
+     * of this probe, never shared across callers or across tracks.
+     */
+    private suspend fun <T> cancellableProbe(
+        request: okhttp3.Request,
+        read: (okhttp3.Response) -> T,
+    ): T = coroutineScope {
+        val call = prober.newCall(request)
+        val finished = AtomicBoolean(false)
+        val watcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished.get()) call.cancel()
+            }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            call.execute().use(read)
+        } finally {
+            finished.set(true)
+            watcher.cancel()
         }
     }
 
