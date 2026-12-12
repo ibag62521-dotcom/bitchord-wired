@@ -3,12 +3,15 @@ package com.music.bitchord.data.innertube
 import com.music.bitchord.data.MonotonicClock
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.Http
+import com.music.bitchord.data.AppProxyKind
 import com.music.bitchord.data.NerdStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -56,9 +59,10 @@ import java.util.concurrent.TimeUnit
  *     load, so it is kept off the hot path and reached only when InnerTubeX
  *     finds nothing. See [newPipeStream].
  *
- *  3. **Whether the URL is real.** A URL can be dead on arrival for reasons no
- *     amount of care predicts, so nothing is handed to the player, or cached,
- *     until bytes have been fetched from it. See [probe].
+ *  3. **Whether the URL is real.** Normally wait for [probe]. For a selected
+ *     WireGuard WEB_REMIX audio stream only, the actual player opens the start
+ *     while the deep range is validated in parallel. Unverified URLs stay
+ *     provisional, and a playback failure restores the strict path.
  */
 object StreamResolver {
     /** The bitrate ceiling in force — the phone's quality setting for the connection it is on. */
@@ -77,6 +81,7 @@ object StreamResolver {
      * afresh — for a setting that changes which stream a resolve picks.
      */
     fun forgetResolved() {
+        clearParallelValidation()
         routeMemory.clear()
         probeMemory.clear()
         newPipeCandidates.clear()
@@ -86,7 +91,24 @@ object StreamResolver {
 
     private const val TAG = "BitChord"
     private val routeMemory = PlaybackRouteMemory { MonotonicClock.nowMs() }
+    private val parallelValidationLock = Any()
+    private class PendingValidation(val stream: Stream, val session: Long) {
+        var job: Job? = null
+    }
+    // Only the currently selected track can hold a provisional stream.
+    private val pendingValidations = HashMap<String, PendingValidation>()
+    private val strictRetryUntil = HashMap<String, Long>()
+
     @Volatile var foregroundVideoId: String? = null
+        set(value) {
+            synchronized(parallelValidationLock) {
+                val previous = field
+                field = value
+                if (previous != null && previous != value) {
+                    pendingValidations.remove(previous)?.job?.cancel()
+                }
+            }
+        }
     // Only one speculative extractor across the process; the existing extraction mutex still serializes NewPipe.
     private val startupHedgePermit = Semaphore(1)
     private val newPipeCandidates = ConcurrentHashMap<String, String>()
@@ -298,8 +320,9 @@ object StreamResolver {
     private const val EXTRACTOR_TIMEOUT_SECONDS = 5L
 
     /**
-     * @return a directly streamable URL that has been proven to serve bytes,
-     *   or throws with a reason worth showing.
+     * @return a stream URL, normally proven to serve bytes; a selected
+     *   WireGuard progressive stream can be provisional while its deep
+     *   validation runs. The actual player still verifies the opening bytes.
      *
      * Results are held briefly — see [recent]. Resolving is the slow part of
      * starting a track, and ExoPlayer asks again for every re-open: each seek
@@ -308,9 +331,17 @@ object StreamResolver {
     suspend fun resolve(videoId: String): String {
         init
 
-        recent[videoId]
-            ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
-            ?.let { return it.url }
+        synchronized(parallelValidationLock) {
+            // Keep exactly the same rendition for concurrent reads of the
+            // selected track; never switch bytes underneath an active decoder.
+            pendingValidations[videoId]
+                ?.takeIf { videoId == foregroundVideoId &&
+                    it.session == InnerTubeXResolver.sessionGeneration.value.toLong() }
+                ?.let { return it.stream.url }
+            recent[videoId]
+                ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
+                ?.let { return it.url }
+        }
 
         // A verdict, not a failure: asking again cannot change the answer, so
         // every caller after the first is told so without a request being sent.
@@ -324,8 +355,110 @@ object StreamResolver {
         // real figure is ever known.
         NerdStats.onStreamPicked(videoId, stream.kbps)
         stream.loudnessDb?.let { loudness[videoId] = it }
+        if (stream.parallelValidation) {
+            beginParallelValidation(videoId, stream)?.let { return it }
+            // Selection/session/quality may have changed during extraction.
+            // Never pass a provisional URL to a background caller in that case.
+            if (timed("$videoId strict validation after selection change") { probe(stream.url) } != Probe.OK) {
+                throw IOException("Stream validation failed; resolve again")
+            }
+        }
         remember(videoId, stream.url)
         return stream.url
+    }
+
+    private fun strictRetryLocked(videoId: String): Boolean {
+        val until = strictRetryUntil[videoId] ?: return false
+        if (MonotonicClock.nowMs() < until) return true
+        strictRetryUntil.remove(videoId)
+        return false
+    }
+
+    private fun markStrictLocked(videoId: String) {
+        val now = MonotonicClock.nowMs()
+        strictRetryUntil.entries.removeAll { it.value <= now }
+        if (strictRetryUntil.size >= 64 && videoId !in strictRetryUntil) {
+            strictRetryUntil.minByOrNull { it.value }?.key?.let { strictRetryUntil.remove(it) }
+        }
+        strictRetryUntil[videoId] = now + 10 * 60 * 1000L
+    }
+
+    private fun mayParallelValidate(videoId: String, url: String, profile: String, mime: String): Boolean {
+        // Narrow rollout: exactly the ordinary progressive route seen in the
+        // startup timing report. No manifests, uploads, premium or downloads.
+        if (Http.configuredRoute.kind != AppProxyKind.WIREGUARD_LOCAL ||
+            profile != "WEB_REMIX__po" || !mime.startsWith("audio/")) return false
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        val length = parsed.queryParameter("clen")?.toLongOrNull() ?: return false
+        if (parsed.scheme != "https" ||
+            (parsed.host != "googlevideo.com" && !parsed.host.endsWith(".googlevideo.com")) ||
+            parsed.encodedPath != "/videoplayback" ||
+            length <= AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES ||
+            isLiveUrl(url)) return false
+        return synchronized(parallelValidationLock) {
+            foregroundVideoId == videoId && !strictRetryLocked(videoId)
+        }
+    }
+
+    private fun beginParallelValidation(videoId: String, stream: Stream): String? =
+        synchronized(parallelValidationLock) {
+            if (foregroundVideoId != videoId || strictRetryLocked(videoId)) return@synchronized null
+            val session = InnerTubeXResolver.sessionGeneration.value.toLong()
+            pendingValidations[videoId]?.takeIf { it.session == session }
+                ?.let { return@synchronized it.stream.url }
+            pendingValidations.remove(videoId)?.job?.cancel()
+            val pending = PendingValidation(stream, session)
+            pendingValidations[videoId] = pending
+            val job = resolverScope.launch(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
+                // Same full-size late range and real audio bytes as before.
+                // The actual opening range goes straight to Media3, rather
+                // than performing an additional duplicate opening request.
+                val verdict = timed("$videoId parallel deep validation") {
+                    probe(stream.url, cacheResult = false)
+                }
+                synchronized(parallelValidationLock) {
+                    if (pendingValidations[videoId] !== pending ||
+                        InnerTubeXResolver.sessionGeneration.value.toLong() != session) return@synchronized
+                    if (verdict == Probe.OK) {
+                        remember(videoId, stream.url)
+                        TrackLog.d(TAG, "Parallel deep validation confirmed", about = videoId)
+                    } else {
+                        // Do not splice a different URL into the active media.
+                        // The real loader handles refusals; subsequent recovery
+                        // and subsequent selections must take the strict route.
+                        markStrictLocked(videoId)
+                        TrackLog.w(TAG, "Parallel deep validation $verdict; strict retry armed", about = videoId)
+                    }
+                }
+            }
+            pending.job = job
+            TrackLog.d(TAG, "TIMING $videoId player handoff; deep validation in parallel", about = videoId)
+            job.start()
+            stream.url
+        }
+
+    /** The real player failed: invalidate only the provisional rendition and
+     * give the existing verified resolver and Media3 recovery the next attempt. */
+    fun onPlaybackFailed(videoId: String, url: String? = null) {
+        synchronized(parallelValidationLock) {
+            val pending = pendingValidations[videoId] ?: return
+            if (url != null && url != pending.stream.url) return
+            pendingValidations.remove(videoId)
+            pending.job?.cancel()
+            markStrictLocked(videoId)
+            probeMemory.forgetUrl(pending.stream.url)
+            recent[videoId]?.takeIf { it.url == pending.stream.url }
+                ?.let { recent.remove(videoId, it) }
+            TrackLog.w(TAG, "Provisional stream failed; next resolve uses strict validation", about = videoId)
+        }
+    }
+
+    private fun clearParallelValidation() {
+        synchronized(parallelValidationLock) {
+            pendingValidations.values.forEach { it.job?.cancel() }
+            pendingValidations.clear()
+            strictRetryUntil.clear()
+        }
     }
 
     /** Per-track loudness, read once and kept for as long as the process runs. */
@@ -406,6 +539,7 @@ object StreamResolver {
      * hearing now that there is a session to send.
      */
     fun onSessionChanged() {
+        clearParallelValidation()
         routeMemory.clear()
         probeMemory.clear()
         newPipeCandidates.clear()
@@ -646,6 +780,11 @@ object StreamResolver {
                 TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
                 return null
             } ?: return null
+            if (attempt == 0 && !uploaded && !requireM4a && !premiumAudio() &&
+                playbackRejected != null && mayParallelValidate(videoId, found.url, found.profileId, found.mimeType)) {
+                TrackLog.d(TAG, "InnerTubeX ${found.profileId} selected for parallel validation", about = videoId)
+                return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb, parallelValidation = true)
+            }
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
             if (verdict == Probe.OK) {
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
@@ -772,7 +911,13 @@ object StreamResolver {
      * be. Playback only ever needs the URL; a download needs the rest of it to
      * name the file and declare its type.
      */
-    class Stream(val url: String, val kbps: Int, val mimeType: String, val loudnessDb: Double? = null) {
+    class Stream(
+        val url: String,
+        val kbps: Int,
+        val mimeType: String,
+        val loudnessDb: Double? = null,
+        internal val parallelValidation: Boolean = false,
+    ) {
 
         /**
          * The container these bytes are actually in, which is not always what
@@ -1020,7 +1165,7 @@ object StreamResolver {
      * [PlayerClient.forStreamUrl] — so this tests the request that matters
      * rather than a more favourable version of it.
      */
-    private fun probe(url: String): Probe {
+    private fun probe(url: String, cacheResult: Boolean = true): Probe {
         val length = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -1058,7 +1203,7 @@ object StreamResolver {
                     response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
                     else -> Probe.OK
                 }
-                if (verdict == Probe.OK) probeMemory.record(probeKey)
+                if (verdict == Probe.OK && cacheResult) probeMemory.record(probeKey)
                 if (verdict != Probe.OK) {
                     TrackLog.w(
                         TAG,
@@ -1132,6 +1277,7 @@ object StreamResolver {
             // way back from a URL costs nothing worth measuring.
             ?: recent.entries.firstOrNull { it.value.url == url }?.key
             ?: return
+        onPlaybackFailed(videoId, url)
         if (newPipeCandidates.remove(videoId, url)) routeMemory.rejectNewPipe(videoId)
         else routeMemory.forgetInnerTube(videoId)
         recent.remove(videoId)

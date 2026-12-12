@@ -4707,6 +4707,9 @@ class PlaybackService : MediaLibraryService() {
         val mediaId = item.mediaId
         val uri = item.localConfiguration?.uri
         val position = player.currentPosition.coerceAtLeast(0L)
+        // A provisional YouTube stream may have failed before or after its
+        // parallel probe. Force the existing strict resolver on recovery.
+        StreamResolver.onPlaybackFailed(item.toSong().videoId)
         val attempts = recoveries.getOrDefault(mediaId, 0) + 1
         recoveries[mediaId] = attempts
         TrackLog.w(
