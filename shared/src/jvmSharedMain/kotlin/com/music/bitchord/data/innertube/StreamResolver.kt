@@ -986,7 +986,7 @@ object StreamResolver {
         val builder = okhttp3.Request.Builder().url(url)
             .header("Range", range)
         val sentHeaders = mediaHeadersFor(url)
-        val probeKey = SuccessfulProbeMemory.Key(url, range, sentHeaders.toMap(), InnerTubeXResolver.sessionGeneration.value)
+        val probeKey = SuccessfulProbeMemory.Key(url, range, sentHeaders.toMap(), InnerTubeXResolver.sessionGeneration.value.toLong())
         if (probeMemory.contains(probeKey)) {
             TrackLog.d(TAG, "Reused recent successful media validation")
             return Probe.OK

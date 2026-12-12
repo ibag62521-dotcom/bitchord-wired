@@ -17,7 +17,7 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
     }
 
     @Synchronized fun preferredInnerTube(id: String): String? = innerTube[id]
-        ?.takeIf { it.second > now() && it.first !in rejectedProfiles(id) }
+        ?.takeIf { it.second > now() && it.first !in rejectedProfiles(id) && it.first.substringBefore("__") !in rejectedProfiles(id) }
         ?.first?.substringBefore("__")
 
     @Synchronized fun forgetInnerTube(id: String) { innerTube.remove(id) }

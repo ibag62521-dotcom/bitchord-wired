@@ -436,13 +436,15 @@ object MusicVideoEngine {
         loadJob = scope.launch {
             // A video surface must not compete with the first audio fetch.
             // Paused preview and explicit seeks still load; track change cancels this job.
-            while (loadedId == videoId && controller?.currentMediaItem?.toSong()?.videoId == videoId &&
+            val audioHeadStartUntil = SystemClock.elapsedRealtime() + 8_000L
+            while (SystemClock.elapsedRealtime() < audioHeadStartUntil && loadedId == videoId &&
+                controller?.currentMediaItem?.toSong()?.videoId == videoId &&
                 controller?.playWhenReady == true && controller?.isPlaying == false &&
                 controller?.playbackState in setOf(Player.STATE_IDLE, Player.STATE_BUFFERING, Player.STATE_READY)
             ) {
                 delay(100L)
             }
-            if (loadedId != videoId) return@launch
+            if (loadedId != videoId || controller?.currentMediaItem?.toSong()?.videoId != videoId) return@launch
             val stream = try {
                 cachedStream(videoId, cap)
                     ?: resolve(videoId, cap)?.also { streams[videoId] = Triple(it, cap, System.currentTimeMillis()) }
