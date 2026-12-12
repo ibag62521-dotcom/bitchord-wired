@@ -166,10 +166,26 @@ object InnerTubeXResolver {
     }
 
     private val logger = InnerTubeLogger { event ->
-        if (event.level == InnerTubeLogLevel.DEBUG && !debugLogging) return@InnerTubeLogger
-        val details = if (event.details.isEmpty()) "" else event.details.entries.joinToString(prefix = " [", postfix = "]") { "${it.key}=${it.value}" }
-        val line = "ITX ${event.tag}: ${event.message}$details"
-        if (event.level == InnerTubeLogLevel.INFO || event.level == InnerTubeLogLevel.DEBUG) TrackLog.d(TAG, line) else TrackLog.w(TAG, line)
+        // Keep high-value diagnostics in optimized builds, without signed URLs or account data.
+        val diagnostic = event.tag in setOf("YouTubeCipherService", "PlayerClientDirector", "InnerTubeExtractor") &&
+            (event.message.contains("skipped by request") || event.message.contains("cipher pass deferred") ||
+                event.message.contains("no usable audio") || event.message.contains("retrying after unusable"))
+        if (event.level == InnerTubeLogLevel.DEBUG && !debugLogging && !diagnostic) return@InnerTubeLogger
+        val allowedKeys = setOf("client", "profile", "profileId", "transport", "exceptionType", "status", "statusCode",
+            "httpStatus", "playabilityStatus", "elapsedMs", "authenticated", "excludedCount",
+            "profilePresent", "tokenUnavailable", "requestFailure", "failurePresent", "tokenPresent", "formatCount")
+        val safeDetails = event.details.filterKeys { it in allowedKeys }.mapValues { (_, value) ->
+            value.take(80).replace(Regex("[^A-Za-z0-9_. -]"), "?")
+        }
+        val details = if (safeDetails.isEmpty()) "" else safeDetails.entries.joinToString(prefix = " [", postfix = "]") { "${it.key}=${it.value}" }
+        val message = event.message.replace(Regex("https?://\\S+", RegexOption.IGNORE_CASE), "<redacted>").take(400)
+        val line = "ITX ${event.tag}: $message$details"
+        val media = event.mediaId
+        if (event.level == InnerTubeLogLevel.INFO || event.level == InnerTubeLogLevel.DEBUG) {
+            if (media == null) TrackLog.d(TAG, line) else TrackLog.d(TAG, line, about = media)
+        } else {
+            if (media == null) TrackLog.w(TAG, line) else TrackLog.w(TAG, line, about = media)
+        }
     }
 
     private val repository = object : PlayerConfigRepository {
@@ -194,7 +210,7 @@ object InnerTubeXResolver {
     private val remoteStore = RemotePlayerConfigStore(http, repository, logger)
     private val cipherService = YouTubeCipherService(http, remoteStore, logger)
     private val extractor = InnerTubeExtractor(
-        configParser = YtConfigParserImpl(http, innerTube, remoteStore, logger),
+        configParser = YtConfigParserImpl(http, innerTube, remoteStore, logger, cipherService),
         cipherService = cipherService,
         innerTube = innerTube,
         tokenProvider = tokenProvider,
@@ -244,7 +260,10 @@ object InnerTubeXResolver {
         innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
         // Premium's rung is ~256kbps; a ceiling under that couldn't keep it.
         val premiumOpus = premium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
-        val stream = extractor.extract(
+        val startedAt = MonotonicClock.nowMs()
+        TrackLog.d(TAG, "ITX audio resolve start; library=0.11.8, SABR disabled, excluded=${(excludedFor(videoId) + skipClients).size}", about = videoId)
+        val stream = try {
+            extractor.extract(
             videoId = videoId,
             hints = ContentHints(isUploaded = true.takeIf { uploaded })
                 .withPremium(premiumOpus)
@@ -257,7 +276,19 @@ object InnerTubeXResolver {
                 else -> AudioQuality.AUTO
             },
             clientPlaybackNonce = generateClientPlaybackNonce(),
-        ) ?: return null
+            )
+        } catch (e: CancellationException) {
+            TrackLog.d(TAG, "ITX audio resolve cancelled after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "ITX audio resolve failed after ${MonotonicClock.nowMs() - startedAt}ms: ${e.javaClass.simpleName}", about = videoId)
+            throw e
+        }
+        if (stream == null) {
+            TrackLog.w(TAG, "ITX audio resolve returned no usable stream after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
+            return null
+        }
+        TrackLog.d(TAG, "ITX audio resolve selected ${stream.profileId} after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
         val extracted = Extracted(
