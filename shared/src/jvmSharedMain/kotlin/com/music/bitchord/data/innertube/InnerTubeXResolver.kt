@@ -77,6 +77,7 @@ object InnerTubeXResolver {
     private var poTokens: TokenProvider? = null
     private var playerDir: File? = null
     private var warmup: Job? = null
+    private var warmupGeneration = -1
 
     /**
      * @param filesDir where the preprocessed EJS players are kept.
@@ -88,10 +89,7 @@ object InnerTubeXResolver {
         prefs = store
         poTokens = poTokenProvider
         playerDir = File(filesDir, "innertubex_players").apply { mkdirs() }
-        scope.launch {
-            cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)
-            warm(WARM_DELAY_MS)
-        }
+        warm(WARM_DELAY_MS)
     }
 
     /**
@@ -100,19 +98,25 @@ object InnerTubeXResolver {
      * BotGuard WebView behind WEB_REMIX's PoToken. Measured cold, those put an
      * age-restricted track 15-20s from first audio when paid on the play path.
      */
+    @Synchronized
     private fun warm(delayMs: Long) {
+        val generation = _sessionGeneration.value
+        if (warmup?.isActive == true && warmupGeneration == generation) return
         warmup?.cancel()
+        warmupGeneration = generation
         warmup = scope.launch {
-            delay(delayMs)
             val start = MonotonicClock.nowMs()
             runCatching {
+                cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)
+                delay(delayMs)
+                if (_sessionGeneration.value != generation) return@launch
                 innerTube.cookie = Innertube.cookie
                 innerTube.visitorData = Innertube.ensureVisitorData()
                 innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
                 extractor.prewarm()
             }.onFailure { if (it is CancellationException) throw it }
                 .onFailure { TrackLog.w(TAG, "InnerTubeX warm-up failed: ${it.message}") }
-                .onSuccess { TrackLog.d(TAG, "InnerTubeX warmed in ${MonotonicClock.nowMs() - start}ms") }
+                .onSuccess { TrackLog.d(TAG, "InnerTubeX warm-up completed in ${MonotonicClock.nowMs() - start}ms (including scheduled delay ${delayMs}ms)") }
         }
     }
 
@@ -448,8 +452,8 @@ object InnerTubeXResolver {
         excluded.clear()
         minted.clear()
         // A new cookie or visitor means a new player config and PoToken binding.
-        if (prefs != null) warm(0)
         _sessionGeneration.update { it + 1 }
+        if (prefs != null) warm(0)
     }
 
     private fun excludedFor(videoId: String): Set<String> {

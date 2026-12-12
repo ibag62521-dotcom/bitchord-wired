@@ -82,6 +82,9 @@ object MusicVideoEngine {
     private const val CATCH_UP_LAG_MS = 900L
     private const val CAUGHT_UP_DRIFT_MS = 250L
     private const val CATCH_UP_LEAD_MS = 150L
+    private const val CATCH_UP_BUFFER_MARGIN_MS = 500L
+    private const val CATCH_UP_WAIT_MS = 750L
+    private const val CATCH_UP_RETRY_MS = 3_000L
     private const val IGNORE_DRIFT_MS = 25L
     private const val PAUSED_FRAME_TOLERANCE_MS = 40L
     private const val SYNC_EVERY_MS = 250L
@@ -114,6 +117,8 @@ object MusicVideoEngine {
     private var bufferingSinceMs: Long? = null
     private var lastBufferCorrectionMs = 0L
     private var catchUpAttempted = false
+    private var catchUpWaitingSinceMs: Long? = null
+    private var lastCatchUpMs = 0L
     private var pausedSeekPositionMs: Long? = null
 
     /** Resolved streams by video: the stream, the height it was asked at, and when. */
@@ -247,6 +252,8 @@ object MusicVideoEngine {
                     ) {
                         lastBufferCorrectionMs = SystemClock.elapsedRealtime()
                         catchUpAttempted = true
+                        lastCatchUpMs = SystemClock.elapsedRealtime()
+                        catchUpWaitingSinceMs = null
                         seek(exo, audio.currentPosition, reason = "buffer_recovery")
                     }
                 }
@@ -508,6 +515,8 @@ object MusicVideoEngine {
         bufferingSinceMs = null
         lastBufferCorrectionMs = 0L
         catchUpAttempted = false
+        catchUpWaitingSinceMs = null
+        lastCatchUpMs = 0L
         pausedSeekPositionMs = null
         _shownVideoId.value = null
         _frameOn.value = null
@@ -536,7 +545,7 @@ object MusicVideoEngine {
         val id = loadedId ?: return
         val state = exo.playbackState
         if (state == Player.STATE_IDLE || (state == Player.STATE_ENDED && !audioSeek)) return
-        if (audioSeek && audio.currentMediaItem?.toSong()?.videoId != id) return
+        if (audio.currentMediaItem?.toSong()?.videoId != id) return
         val speed = audio.playbackParameters.speed
         val audioPos = audio.currentPosition
         val drift = exo.currentPosition - audioPos
@@ -545,7 +554,11 @@ object MusicVideoEngine {
         exo.playWhenReady = playing
         if (audioSeek || !playing) {
             setSpeed(exo, speed)
-            if (audioSeek) catchUpAttempted = false
+            catchUpWaitingSinceMs = null
+            if (audioSeek) {
+                catchUpAttempted = false
+                lastCatchUpMs = 0L
+            }
             // A paused position needs a single frame request, even if decoding it takes time.
             if (abs(drift) > PAUSED_FRAME_TOLERANCE_MS && (audioSeek || pausedSeekPositionMs != audioPos)) {
                 if (audioSeek || state == Player.STATE_READY) {
@@ -558,14 +571,32 @@ object MusicVideoEngine {
 
         pausedSeekPositionMs = null
         if (state != Player.STATE_READY) return
-        // Rearm only after convergence. A slow seek must not trigger a second one
-        // while the audio is still moving ahead of the video.
-        if (abs(drift) <= CAUGHT_UP_DRIFT_MS) catchUpAttempted = false
+        val now = SystemClock.elapsedRealtime()
+        val target = audioPos + CATCH_UP_LEAD_MS
+        val targetBuffered = exo.bufferedPosition >= target + CATCH_UP_BUFFER_MARGIN_MS
+        if (abs(drift) <= CAUGHT_UP_DRIFT_MS) {
+            catchUpAttempted = false
+            catchUpWaitingSinceMs = null
+        }
+        // A previous seek may have fallen behind again during buffering.
+        // Retry only with enough buffered video and a cooldown.
+        if (catchUpAttempted && targetBuffered && now - lastCatchUpMs >= CATCH_UP_RETRY_MS) {
+            catchUpAttempted = false
+        }
         if (drift < -CATCH_UP_LAG_MS && !catchUpAttempted) {
-            catchUpAttempted = true
-            setSpeed(exo, speed)
-            seek(exo, audioPos + CATCH_UP_LEAD_MS, reason = "catch_up")
-            return
+            val waitingSince = catchUpWaitingSinceMs ?: now.also { catchUpWaitingSinceMs = it }
+            // Avoid immediately throwing away the first buffer. Bound the
+            // wait so a slow stream still gets the original catch-up chance.
+            if (targetBuffered || now - waitingSince >= CATCH_UP_WAIT_MS) {
+                catchUpAttempted = true
+                lastCatchUpMs = now
+                catchUpWaitingSinceMs = null
+                setSpeed(exo, speed)
+                seek(exo, target, reason = if (targetBuffered) "catch_up_buffered" else "catch_up_timeout")
+                return
+            }
+        } else {
+            catchUpWaitingSinceMs = null
         }
 
         // Let an ahead-of-audio video slow down without seeking backward.

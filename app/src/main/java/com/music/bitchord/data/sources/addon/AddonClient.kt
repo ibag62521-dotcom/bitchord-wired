@@ -10,6 +10,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -418,6 +420,8 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
             val responseCall = try {
                 client.newCall(request).execute()
             } catch (e: java.io.IOException) {
+                // A cancelled losing lookup is not a server outage.
+                currentCoroutineContext().ensureActive()
                 if (playbackLookup) gatewayRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
                 throw e
             }
@@ -432,10 +436,16 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
                     authChallenge != null -> {
                         val code = AUTH_ERROR.find(authChallenge)?.groupValues?.get(1)
                         when {
-                            authRetries >= 2 -> throw AddonException(AddonAuth.rejectionMessage(code))
+                            authRetries >= 2 -> {
+                                if (playbackLookup) authenticationRetryAt.set(System.nanoTime() + AUTH_PAUSE_NANOS)
+                                throw AddonException(AddonAuth.rejectionMessage(code))
+                            }
                             auth.isEmpty() -> authRequired = true
                             code == "expired" || code == "invalid_token" -> rejectedToken = auth[AddonAuth.TOKEN_HEADER]
-                            else -> throw AddonException(AddonAuth.rejectionMessage(code))
+                            else -> {
+                                if (playbackLookup) authenticationRetryAt.set(System.nanoTime() + AUTH_PAUSE_NANOS)
+                                throw AddonException(AddonAuth.rejectionMessage(code))
+                            }
                         }
                         authRetries++
                         RETRY_NOW

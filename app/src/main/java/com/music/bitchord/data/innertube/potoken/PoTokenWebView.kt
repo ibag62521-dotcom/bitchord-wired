@@ -287,6 +287,9 @@ class PoTokenWebView private constructor(
             suspendCancellableCoroutine { cont ->
                 TrackLog.d(TAG, "PO-token generation requested")
                 addPoTokenEmitter(requestKey, cont)
+                // A cancelled losing request must not retain its continuation
+                // or allow a late JS callback to deliver into another request.
+                cont.invokeOnCancellation { popPoTokenContinuation(requestKey) }
                 // The IIFE keeps requestKey/u8Identifier lexically captured per call: bare globals
                 // here would let a concurrent call reassign them before this call's promise
                 // resolves, delivering this token to the other call's continuation.
@@ -340,7 +343,9 @@ class PoTokenWebView private constructor(
             return
         }
 
-        TrackLog.d(TAG, "PO token decoded")
+        // Observe size only. Different valid token forms have different
+        // lengths; never reject, truncate or log the token itself.
+        TrackLog.d(TAG, "PO token decoded encodedLength=${poToken.length} rawBytes=${if (poTokenU8.isBlank()) 0 else poTokenU8.count { it == ',' } + 1}")
         popPoTokenContinuation(requestKey)?.resume(poToken)
     }
 
@@ -357,11 +362,12 @@ class PoTokenWebView private constructor(
         return poTokenContinuations.remove(identifier)
     }
 
-    private fun popAllPoTokenContinuations(): Map<String, Continuation<String>> {
-        val result = poTokenContinuations.toMap()
-        poTokenContinuations.clear()
-        return result
-    }
+    private fun popAllPoTokenContinuations(): Map<String, Continuation<String>> =
+        synchronized(poTokenContinuations) {
+            val result = poTokenContinuations.toMap()
+            poTokenContinuations.clear()
+            result
+        }
     //endregion
 
     //region Utils
