@@ -55,6 +55,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.upstream.BandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
@@ -4617,13 +4618,41 @@ class PlaybackService : MediaLibraryService() {
      * Only [StreamResolver.PermanentlyUnplayableException] is refused, and it is
      * refused rather than delayed because the resolver has already established
      * the answer cannot change — it is the type it uses to say exactly that.
-     * Everything else keeps the default behaviour, which is right: a shaped
-     * response or a dropped connection is worth another go.
+     * A refused URL pinned to the foreground progressive YouTube track also
+     * goes directly to service recovery, where the old cache and pin can be
+     * released together. Retrying it in the loader would reuse the same URL.
+     * Unpinned streams, background playback and transient transport failures
+     * retain the default retry policy.
      */
     private class PermanentAwareLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
         override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
             if (isPermanent(loadErrorInfo.exception)) return C.TIME_UNSET
+            if (isRefusedForegroundPin(loadErrorInfo.exception)) {
+                TrackLog.d("BitChord", "Pinned audio URL refused; handing off to playback recovery")
+                return C.TIME_UNSET
+            }
             return super.getRetryDelayMsFor(loadErrorInfo)
+        }
+
+        private fun isRefusedForegroundPin(error: Throwable?): Boolean {
+            val id = StreamResolver.foregroundVideoId ?: return false
+            val pinned = StreamChoice.of(id) ?: return false
+            if (!StreamChoice.isYouTube(id)) return false
+            var cause = error
+            var depth = 0
+            while (cause != null && depth++ < CAUSE_DEPTH) {
+                val current = cause
+                if (current is HttpDataSource.InvalidResponseCodeException) {
+                    val uri = current.dataSpec.uri
+                    val host = uri.host?.lowercase() ?: return false
+                    return current.responseCode in setOf(403, 404, 410) &&
+                        (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+                        uri.path == "/videoplayback" &&
+                        uri.toString() == pinned.url
+                }
+                cause = current.cause?.takeIf { it !== current }
+            }
+            return false
         }
 
         private fun isPermanent(error: Throwable?): Boolean {
@@ -4859,11 +4888,20 @@ class PlaybackService : MediaLibraryService() {
             TrackLog.w("BitChord", "Temporary playback failure: route=${Http.configuredRoute.kind}, deadline=$deadline", about = mediaId)
             UnplayableTracks.mark(item.toSong().videoId, temporary = true)
         }
+        // The user may have already selected another item or restarted this
+        // one while the failed loader is releasing its cache lock.
+        fun stillRecovering(): Boolean =
+            this@PlaybackService.player === player &&
+                player.currentMediaItem?.mediaId == mediaId &&
+                player.playerError === error
+
         scope.launch(TrackLog.about(mediaId)) {
             // Long enough for the released source to let go of the cache keys
             // about to be removed, short enough to read as a stutter.
             delay(RECOVERY_DELAY_MS)
+            if (!stillRecovering()) return@launch
             uri?.let { withContext(Dispatchers.IO) { AudioCache.discard(it, keepComplete = networkFault) } }
+            if (!stillRecovering()) return@launch
             // The bytes go even when nothing is going to be prepared after
             // them. A half-filled entry whose owner has just been forgotten is
             // the seam this file's [StreamChoice] note is about: the next play

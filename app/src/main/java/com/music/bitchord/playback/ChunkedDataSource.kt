@@ -12,6 +12,7 @@ import androidx.media3.datasource.TransferListener
 import com.music.bitchord.data.innertube.PlayerClient
 import com.music.bitchord.data.innertube.StreamResolver
 import java.io.InterruptedIOException
+import java.io.EOFException
 
 /**
  * Fetches a stream as a run of bounded ranges instead of one open-ended read.
@@ -116,6 +117,13 @@ class ChunkedDataSource(
         try {
             upstream.open(spec)
         } catch (e: Exception) {
+            // A failed open may still have acquired an upstream response.
+            // Do not leave it open merely because chunkOpen was not set yet.
+            try {
+                upstream.close()
+            } catch (closeError: Exception) {
+                if (closeError !== e) e.addSuppressed(closeError)
+            }
             // Which client minted the URL is the first thing worth knowing when
             // a range is refused, and it isn't recoverable from anywhere else by
             // the time this surfaces as a playback error. A cancelled read-ahead
@@ -172,6 +180,10 @@ class ChunkedDataSource(
             }
             chunkRemaining = 0L
         }
+        // An advertised finite stream is not finished while bytes remain.
+        // Let the existing loader/recovery budget handle a truncated response
+        // instead of silently reporting a successful end of the song.
+        if (bytesRemaining > 0L) throw EOFException("Audio range ended before the declared length")
         return C.RESULT_END_OF_INPUT
     }
 
