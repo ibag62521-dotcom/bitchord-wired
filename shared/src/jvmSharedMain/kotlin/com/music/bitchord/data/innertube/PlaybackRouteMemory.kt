@@ -25,7 +25,7 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
     @Synchronized fun confirmNewPipe(id: String) {
         val t = now()
         innerTube.remove(id)
-        if ((tracks[id] ?: 0L) <= t && preferUntil <= t) preferUntil = t + 60_000L
+        preferUntil = t + 60_000L
         if (tracks.size >= 128) tracks.remove(tracks.keys.first())
         tracks[id] = t + 300_000L
     }

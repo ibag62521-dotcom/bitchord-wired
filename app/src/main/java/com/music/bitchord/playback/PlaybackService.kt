@@ -4357,6 +4357,7 @@ class PlaybackService : MediaLibraryService() {
         alreadyAudible: Boolean = false,
     ) {
         val exoPlayer = player ?: return
+        StreamResolver.foregroundVideoId = mediaItem?.toSong()?.videoId
         syncBoundedContextCursor(exoPlayer, mediaItem)
         if (boundedContextWindow != null && !ListenTogether.state.value.inParty) {
             saveBoundedContextSnapshot(exoPlayer)
@@ -6299,7 +6300,7 @@ class PlaybackService : MediaLibraryService() {
         // few seconds in instead of a clean start, which is the trade this
         // whole path is built to make.
         if (quick != null && StreamContainer.isManifest(quick.url)) {
-            val url = runCatching { fallback.await().getOrThrow() }.getOrNull()
+            val url = withTimeoutOrNull(500L) { fallback.await().getOrNull() }
             if (url != null) {
                 TrackLog.d(
                     "BitChord",
@@ -6321,10 +6322,10 @@ class PlaybackService : MediaLibraryService() {
             // fail its first read, and [replayAsManifest] rebuilds the item
             // with the type declared and prepares it again. A cut before the
             // first note beats a track that does not play at all.
-            TrackLog.w(
+            fallback.cancel()
+            TrackLog.d(
                 "BitChord",
-                "'${target.title}' has only a manifest and YouTube cannot serve it; " +
-                    "letting it fail once to declare its type",
+                "'${target.title}' has a validated manifest; reopening with its declared type instead of waiting for YouTube",
                 about = videoId,
             )
             NerdStats.onLosslessRaceEnd(videoId)
@@ -7132,6 +7133,7 @@ class PlaybackService : MediaLibraryService() {
      * tracks is more than it does anything with, but it decides that, not this.
      */
     private fun prefetchAround(player: ExoPlayer) {
+        if (!player.isPlaying) { cancelPrefetch(); return }
         // Direct Source Stream reads ahead from its own window instead — see
         // [driveDirectWindow]. Anything the ordinary read-ahead had running
         // for the old queue is dropped with it.
@@ -8623,6 +8625,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         StreamResolver.supportsHlsPlayback = false
+        StreamResolver.foregroundVideoId = null
         crossfade?.cancelAutoMixVisual()
         invalidateQueueUndo()
         queueUndoRestoreBatch = null
