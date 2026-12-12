@@ -75,10 +75,25 @@ object StreamResolver {
      * afresh — for a setting that changes which stream a resolve picks.
      */
     fun forgetResolved() {
+        routeMemory.clear()
+        newPipeCandidates.clear()
         recent.clear()
     }
 
     private const val TAG = "BitChord"
+    private val routeMemory = PlaybackRouteMemory { MonotonicClock.nowMs() }
+    private val newPipeCandidates = ConcurrentHashMap<String, String>()
+
+    /** Learn from audible playback, not from an extracted URL alone. */
+    fun onPlaybackStarted(videoId: String, url: String) {
+        if (newPipeCandidates[videoId] == url) routeMemory.confirmNewPipe(videoId)
+    }
+
+    private fun newPipeCandidate(videoId: String, stream: Stream): Stream {
+        if (newPipeCandidates.size >= 64) newPipeCandidates.clear()
+        newPipeCandidates[videoId] = stream.url
+        return stream
+    }
     // Only hosts with a manifest-capable player opt in; downloads stay file-only.
     @Volatile var supportsHlsPlayback: Boolean = false
     private const val RESOLUTION_DEADLINE_MS = 90_000L
@@ -379,6 +394,8 @@ object StreamResolver {
      * hearing now that there is a session to send.
      */
     fun onSessionChanged() {
+        routeMemory.clear()
+        newPipeCandidates.clear()
         com.music.bitchord.data.UnplayableTracks.clearAll()
         InnerTubeXResolver.onSessionChanged()
         unplayable.clear()
@@ -449,7 +466,25 @@ object StreamResolver {
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId) }
+            val prefer = !UploadedTracks.contains(videoId) && !premiumAudio() && routeMemory.prefersNewPipe(videoId)
+            val preferred = if (prefer) {
+                TrackLog.d(TAG, "NewPipe preferred after confirmed playback", about = videoId)
+                try {
+                    newPipeCandidate(videoId, timed("$videoId preferred NewPipe") { extractStream(videoId, ::pickForQuality) })
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: LinkageError) {
+                    routeMemory.rejectNewPipe(videoId)
+                    TrackLog.w(TAG, "Preferred NewPipe unavailable: ${e.javaClass.simpleName}", about = videoId)
+                    null
+                } catch (e: Exception) {
+                    routeMemory.rejectNewPipe(videoId)
+                    TrackLog.w(TAG, "Preferred NewPipe failed: ${e.javaClass.simpleName}; trying InnerTubeX", about = videoId)
+                    null
+                }
+            } else null
+            val rejected = mutableSetOf<String>()
+            preferred ?: timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected) }
                 ?.let { found ->
                     // A live broadcast's adaptive URL is one window of a stream
                     // that keeps growing: it plays the few seconds that exist
@@ -459,11 +494,11 @@ object StreamResolver {
                 }
                 ?: run {
                     val hls = if (supportsHlsPlayback) withTimeoutOrNull(15_000L) {
-                        tryHlsPlayback(videoId)
+                        tryHlsPlayback(videoId, rejected)
                     } else null
                     hls ?: run {
                         TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
-                        timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
+                        newPipeCandidate(videoId, timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) })
                     }
                 }
         } catch (e: CancellationException) {
@@ -528,8 +563,10 @@ object StreamResolver {
         uploaded: Boolean = false,
         escalateToUpload: Boolean = true,
         playRefusedUpload: Boolean = false,
+        playbackRejected: MutableSet<String>? = null,
     ): Stream? {
         val skip = mutableSetOf<String>()
+        if (!uploaded && playbackRejected != null) skip += routeMemory.rejectedProfiles(videoId)
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
             val found = try {
                 InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a, uploaded, premiumAudio())
@@ -551,6 +588,10 @@ object StreamResolver {
                 return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
             }
             skip += found.profileId
+            if (!uploaded && playbackRejected != null) {
+                playbackRejected += found.profileId
+                if (verdict == Probe.REFUSED) routeMemory.rejectProfile(videoId, found.profileId)
+            }
 
             if (escalateToUpload && attempt == 0 && !uploaded &&
                 verdict == Probe.REFUSED && !Innertube.cookie.isNullOrBlank()
@@ -597,15 +638,16 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
+        playbackRejected: MutableSet<String>? = null,
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
             innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true, playRefusedUpload = true)
                 ?.let { return it }
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
-            return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
+            return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false, playbackRejected = playbackRejected)
         }
-        return innerTubeXStream(videoId, maxKbps, requireM4a)
+        return innerTubeXStream(videoId, maxKbps, requireM4a, playbackRejected = playbackRejected)
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
@@ -613,9 +655,9 @@ object StreamResolver {
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
     /** HLS fallback is playback-only. Keep SABR disabled until a native adapter exists. */
-    private suspend fun tryHlsPlayback(videoId: String): Stream? {
+    private suspend fun tryHlsPlayback(videoId: String, rejected: Set<String>): Stream? {
         val found = try {
-            InnerTubeXResolver.extract(videoId, maxKbps(), premium = premiumAudio(), allowHls = true)
+            InnerTubeXResolver.extract(videoId, maxKbps(), skipClients = rejected + routeMemory.rejectedProfiles(videoId), premium = premiumAudio(), allowHls = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1012,6 +1054,7 @@ object StreamResolver {
             // way back from a URL costs nothing worth measuring.
             ?: recent.entries.firstOrNull { it.value.url == url }?.key
             ?: return
+        if (newPipeCandidates.remove(videoId, url)) routeMemory.rejectNewPipe(videoId)
         recent.remove(videoId)
     }
 

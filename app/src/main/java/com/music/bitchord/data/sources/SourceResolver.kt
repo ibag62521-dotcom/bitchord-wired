@@ -8,6 +8,9 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
 import com.music.bitchord.playback.StreamContainer
+import com.music.bitchord.download.Downloader
+import com.music.bitchord.data.MonotonicClock
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -42,6 +45,23 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
+    private data class RefusedCopy(val source: String, val target: TrackMatcher.Target)
+    private val refusedCopies = ConcurrentHashMap<RefusedCopy, Long>()
+
+    private fun copyRefused(source: MusicSource, target: TrackMatcher.Target): Boolean =
+        (refusedCopies[RefusedCopy(source.configId, target)] ?: 0L) > MonotonicClock.nowMs()
+
+    private suspend fun readableForPlayback(source: MusicSource, target: TrackMatcher.Target, stream: SourceStream): SourceStream? {
+        if (copyRefused(source, target)) return null
+        val result = Downloader.checkPlaybackOpening(stream.url, stream.headers, StreamContainer.isManifest(stream.url))
+        if (result == Downloader.PlaybackOpening.READABLE) return stream
+        if (result == Downloader.PlaybackOpening.REFUSED) {
+            if (refusedCopies.size >= 256) refusedCopies.clear()
+            refusedCopies[RefusedCopy(source.configId, target)] = MonotonicClock.nowMs() + 60_000L
+        }
+        TrackLog.w(TAG, "${source.displayName}: playback opening $result; keeping other sources available")
+        return null
+    }
 
     /**
      * What to ask a source for, right now, from the connection's ceiling alone
@@ -292,8 +312,9 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val request = requestForNow()
         val (source, stream) = bestAcross(
-            rankedAbove(youtube.configId, active), target, request,
+            rankedAbove(youtube.configId, active).filterNot { copyRefused(it, target) }, target, request,
             requireSharedArtist = target.artist.isNotBlank(),
+            refine = { candidate, stream -> readableForPlayback(candidate, target, stream) },
         )
             ?: return null
         // Says what was found, not what the caller will do with it. This
@@ -453,7 +474,10 @@ object SourceResolver {
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
         val quick = rankedAbove(youtube.configId, active).filter { it.kind.worthPrefetching }
         if (quick.isEmpty()) return null
-        val (source, stream) = bestAcross(quick, target, requestForNow()) ?: return null
+        val (source, stream) = bestAcross(quick.filterNot { copyRefused(it, target) }, target, requestForNow(),
+            requireSharedArtist = target.artist.isNotBlank(),
+            refine = { candidate, stream -> readableForPlayback(candidate, target, stream) },
+        ) ?: return null
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
@@ -550,13 +574,16 @@ object SourceResolver {
         // and the seam then landed mid-song rather than near its start. Raced,
         // the same swap happens inside a second.
         val (source, chosen) = bestAcross(
-            rankedAbove(youtube.configId, active).filterNot { it.configId == servedBy },
+            rankedAbove(youtube.configId, active).filterNot { it.configId == servedBy || copyRefused(it, target) },
             target,
             request,
             waitForAll = true,
             strictLength = true,
             requireSharedArtist = true,
             driftSec = upgradeSlackSec(),
+            refine = { candidate, stream ->
+                if (worthSwapping(stream.format, playing)) readableForPlayback(candidate, target, stream) else null
+            },
         ) { candidate, stream ->
             worthSwapping(stream.format, playing).also { worth ->
                 // Named rather than skipped silently. This is the one refusal

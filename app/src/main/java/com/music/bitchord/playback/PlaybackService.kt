@@ -1019,7 +1019,12 @@ class PlaybackService : MediaLibraryService() {
                 // Sound is out of the speaker, so whatever happens to this track
                 // from here is a failure mid-song. Also the one thing that can
                 // say the queue is not simply unplayable end to end.
-                exoPlayer.currentMediaItem?.toSong()?.videoId?.let(UnplayableTracks::clear)
+                exoPlayer.currentMediaItem?.toSong()?.videoId?.let { id ->
+                    UnplayableTracks.clear(id)
+                    if (StreamChoice.isYouTube(id)) StreamChoice.of(id)?.url?.let { url ->
+                        StreamResolver.onPlaybackStarted(id, url)
+                    }
+                }
                 audibleMediaId = exoPlayer.currentMediaItem?.mediaId
                 consecutiveErrorSkips = 0
             }
