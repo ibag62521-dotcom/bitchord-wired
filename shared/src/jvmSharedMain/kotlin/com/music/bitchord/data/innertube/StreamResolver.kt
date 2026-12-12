@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -83,6 +85,9 @@ object StreamResolver {
 
     private const val TAG = "BitChord"
     private val routeMemory = PlaybackRouteMemory { MonotonicClock.nowMs() }
+    @Volatile var foregroundVideoId: String? = null
+    // Only one speculative extractor across the process; the existing extraction mutex still serializes NewPipe.
+    private val startupHedgePermit = Semaphore(1)
     private val newPipeCandidates = ConcurrentHashMap<String, String>()
     private val probeMemory = SuccessfulProbeMemory { MonotonicClock.nowMs() }
 
@@ -473,41 +478,31 @@ object StreamResolver {
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            val prefer = !UploadedTracks.contains(videoId) && !premiumAudio() && routeMemory.prefersNewPipe(videoId)
-            val preferred = if (prefer) {
-                TrackLog.d(TAG, "NewPipe preferred after confirmed playback", about = videoId)
-                try {
-                    newPipeCandidate(videoId, timed("$videoId preferred NewPipe") { extractStream(videoId, ::pickForQuality) })
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: LinkageError) {
-                    routeMemory.rejectNewPipe(videoId)
-                    TrackLog.w(TAG, "Preferred NewPipe unavailable: ${e.javaClass.simpleName}", about = videoId)
-                    null
-                } catch (e: Exception) {
-                    routeMemory.rejectNewPipe(videoId)
-                    TrackLog.w(TAG, "Preferred NewPipe failed: ${e.javaClass.simpleName}; trying InnerTubeX", about = videoId)
-                    null
-                }
-            } else null
-            val rejected = mutableSetOf<String>()
-            preferred ?: timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected) }
-                ?.let { found ->
-                    // A live broadcast's adaptive URL is one window of a stream
-                    // that keeps growing: it plays the few seconds that exist
-                    // and then ends. Live is played from its HLS playlist.
-                    if (!isLiveUrl(found.url)) found
-                    else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: found
-                }
-                ?: run {
-                    val hls = if (supportsHlsPlayback) withTimeoutOrNull(15_000L) {
-                        tryHlsPlayback(videoId, rejected)
+            val rejected = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            val knownUpload = UploadedTracks.contains(videoId)
+            val ordinary = !knownUpload && !premiumAudio()
+            val prefer = ordinary && routeMemory.prefersNewPipe(videoId)
+            val preferred = if (prefer) tryNewPipeOnce(videoId, "preferred NewPipe", verify = false) else null
+            val early = preferred ?: if (ordinary && videoId == foregroundVideoId && !prefer) {
+                raceOrdinaryPlayback(videoId, rejected)
+            } else {
+                timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = ordinary) }
+            }
+            if (early != null) {
+                if (!isLiveUrl(early.url)) early
+                else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: early
+            } else {
+                // A known-good file route gets a turn before another long HLS client walk.
+                val file = tryNewPipeOnce(videoId, "NewPipe before HLS", verify = false)
+                file ?: run {
+                    val upload = if (ordinary && !Innertube.cookie.isNullOrBlank() && rejected.isNotEmpty()) {
+                        askAsUpload(videoId, maxKbps(), false)
                     } else null
-                    hls ?: run {
-                        TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
-                        newPipeCandidate(videoId, timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) })
-                    }
+                    upload ?: (if (supportsHlsPlayback) withTimeoutOrNull(15_000L) {
+                        tryHlsPlayback(videoId, rejected.toSet())
+                    } else null) ?: newPipeCandidate(videoId, timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) })
                 }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: LinkageError) {
@@ -555,6 +550,52 @@ object StreamResolver {
         }
         TrackLog.d(TAG, "TIMING $videoId total resolve: ${MonotonicClock.nowMs() - resolveStart}ms")
         return stream
+    }
+
+    private suspend fun tryNewPipeOnce(videoId: String, label: String, verify: Boolean): Stream? {
+        return try {
+            val found = timed("$videoId $label") { extractStream(videoId, ::pickForQuality) }
+            if (verify && probe(found.url) != Probe.OK) null else newPipeCandidate(videoId, found)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LinkageError) {
+            TrackLog.w(TAG, "$label unavailable: ${e.javaClass.simpleName}", about = videoId)
+            null
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "$label failed: ${e.javaClass.simpleName}", about = videoId)
+            null
+        }
+    }
+
+    /**
+     * Give the existing direct resolver a head start, then at most one speculative
+     * extraction for the selected track. A null/failed leg cannot beat a usable URL.
+     * The speculative job is owned by resolverScope because NewPipe's blocking
+     * HTTP calls cannot join instantly on cancellation. Cancel both on exit; the
+     * semaphore stays held until any blocking extraction actually unwinds.
+     */
+    private suspend fun raceOrdinaryPlayback(videoId: String, rejected: MutableSet<String>): Stream? {
+        val direct = resolverScope.async(TrackLog.about(videoId)) {
+            timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = true) }
+        }
+        val alternate = resolverScope.async(TrackLog.about(videoId)) {
+            delay(850L)
+            if (videoId != foregroundVideoId || !startupHedgePermit.tryAcquire()) return@async null
+            try {
+                tryNewPipeOnce(videoId, "hedged NewPipe", verify = true)
+            } finally {
+                startupHedgePermit.release()
+            }
+        }
+        return try {
+            select {
+                direct.onAwait { found -> found ?: alternate.await() }
+                alternate.onAwait { found -> found ?: direct.await() }
+            }
+        } finally {
+            direct.cancel()
+            alternate.cancel()
+        }
     }
 
     /**
@@ -660,6 +701,7 @@ object StreamResolver {
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
         playbackRejected: MutableSet<String>? = null,
+        deferUploadGuess: Boolean = false,
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
@@ -668,7 +710,7 @@ object StreamResolver {
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
             return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false, playbackRejected = playbackRejected)
         }
-        return innerTubeXStream(videoId, maxKbps, requireM4a, playbackRejected = playbackRejected)
+        return innerTubeXStream(videoId, maxKbps, requireM4a, escalateToUpload = !deferUploadGuess, playbackRejected = playbackRejected)
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
