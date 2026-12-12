@@ -292,4 +292,5 @@
     <string name="queue_selection_remove">Remove</string>
     <string name="queue_add_all_to_playlist">Add all to playlist</string>
     <string name="track_not_playable">Unavailable</string>
+    <string name="track_temporarily_unavailable">Temporarily unavailable</string>
 </resources>

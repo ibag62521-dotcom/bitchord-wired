@@ -6,6 +6,19 @@ import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class UnplayableTracksTest {
+    @Test fun temporaryFailureDoesNotOverwriteConfirmedVerdict() {
+        UnplayableTracks.clearAll()
+        try {
+            UnplayableTracks.mark("a")
+            UnplayableTracks.mark("a", temporary = true)
+            assertEquals(false, UnplayableTracks.expiries.value["a"]?.temporary)
+            UnplayableTracks.mark("b", temporary = true)
+            assertEquals(true, UnplayableTracks.expiries.value["b"]?.temporary)
+            UnplayableTracks.mark("b")
+            assertEquals(false, UnplayableTracks.expiries.value["b"]?.temporary)
+        } finally { UnplayableTracks.clearAll() }
+    }
+
     @Test fun verdictIsTrackSpecificAndCanBeCleared() {
         UnplayableTracks.clearAll()
         try {

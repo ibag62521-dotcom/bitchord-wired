@@ -1116,6 +1116,16 @@ class AddonSourceTest {
         assertEquals(0, answers.size)
     }
 
+    @Test
+    fun `long rate limit does not hold or repeat a playback request`() = runBlocking {
+        route("/manifest.json", manifest())
+        route("/stream/t1", MockResponse().setResponseCode(429).setHeader("Retry-After", "8"))
+        val addon = AddonClient(server.url("/").toString())
+        assertTrue(addon.stream("t1", AddonClient.TIER_LOSSLESS).exceptionOrNull() is AddonUnavailable)
+        assertTrue(addon.stream("t2", AddonClient.TIER_LOSSLESS).exceptionOrNull() is AddonUnavailable)
+        assertEquals(1, synchronized(seen) { seen.count { it.requestUrl?.encodedPath?.startsWith("/stream/") == true } })
+    }
+
     // ── Fallback quality inference ────────────────────────────────────────
 
     /**

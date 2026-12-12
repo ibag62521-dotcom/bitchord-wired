@@ -254,6 +254,7 @@ object InnerTubeXResolver {
         requireM4a: Boolean = false,
         uploaded: Boolean = false,
         premium: Boolean = false,
+        allowHls: Boolean = false,
     ): Extracted? {
         innerTube.cookie = Innertube.cookie
         innerTube.visitorData = Innertube.ensureVisitorData()
@@ -261,13 +262,13 @@ object InnerTubeXResolver {
         // Premium's rung is ~256kbps; a ceiling under that couldn't keep it.
         val premiumOpus = premium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
         val startedAt = MonotonicClock.nowMs()
-        TrackLog.d(TAG, "ITX audio resolve start; library=0.11.8, SABR disabled, excluded=${(excludedFor(videoId) + skipClients).size}", about = videoId)
+        TrackLog.d(TAG, "ITX audio resolve start; library=0.11.8, route=${Http.configuredRoute.kind}, HLS=$allowHls, SABR disabled, excluded=${(excludedFor(videoId) + skipClients).size}", about = videoId)
         val stream = try {
             extractor.extract(
             videoId = videoId,
             hints = ContentHints(isUploaded = true.takeIf { uploaded })
                 .withPremium(premiumOpus)
-                .withStreamCapabilities(allowHls = false, allowSabr = false, allowBoundedRange = true),
+                .withStreamCapabilities(allowHls = allowHls, allowSabr = false, allowBoundedRange = true),
             excludedClients = excludedFor(videoId) + skipClients,
             audioQuality = when {
                 requireM4a -> AudioQuality.MP4

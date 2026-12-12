@@ -1431,6 +1431,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        StreamResolver.supportsHlsPlayback = true
 
         if (com.music.bitchord.data.innertube.Innertube.cookie == null) {
             com.music.bitchord.data.innertube.Innertube.cookie = com.music.bitchord.auth.AuthStore(this).cookie
@@ -1822,10 +1823,12 @@ class PlaybackService : MediaLibraryService() {
                     .build()
             }
             val won = runBlocking(about) {
-                resolveWithModulePriority(
-                    videoId = videoId,
-                    target = SourceResolver.targetIn(dataSpec.uri),
-                )
+                withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+                    resolveWithModulePriority(
+                        videoId = videoId,
+                        target = SourceResolver.targetIn(dataSpec.uri),
+                    )
+                } ?: throw StreamResolver.ResolutionDeadlineException()
             }
             when (won) {
                 is Resolved.Module -> {
@@ -4621,7 +4624,8 @@ class PlaybackService : MediaLibraryService() {
             var cause = error
             var depth = 0
             while (cause != null && depth++ < CAUSE_DEPTH) {
-                if (cause is StreamResolver.PermanentlyUnplayableException) return true
+                if (cause is StreamResolver.PermanentlyUnplayableException ||
+                    cause is StreamResolver.ResolutionDeadlineException) return true
                 cause = cause.cause?.takeIf { it !== cause }
             }
             return false
@@ -4769,7 +4773,9 @@ class PlaybackService : MediaLibraryService() {
         // more full walks for an answer already in hand — and in the report they
         // were exactly that, at roughly seventeen youtubei requests each.
         val verdict = permanentReason(error)
-        val givingUp = verdict != null || attempts > MAX_RECOVERIES
+        val deadline = generateSequence<Throwable>(error) { it.cause?.takeIf { cause -> cause !== it } }
+            .take(8).any { it is StreamResolver.ResolutionDeadlineException }
+        val givingUp = verdict != null || attempts > MAX_RECOVERIES || (deadline && audibleMediaId != mediaId)
         // A track that has never made a sound has *failed to start*, whatever
         // the error was, and the queue should move past it once the attempts are
         // spent — see [skipReason]. Read here rather than after the delay below,
@@ -4844,6 +4850,7 @@ class PlaybackService : MediaLibraryService() {
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
         if (verdict == null && givingUp && neverStarted && !AudioCache.isOffline()) {
+            TrackLog.w("BitChord", "Temporary playback failure: route=${Http.configuredRoute.kind}, deadline=$deadline", about = mediaId)
             UnplayableTracks.mark(item.toSong().videoId, temporary = true)
         }
         scope.launch(TrackLog.about(mediaId)) {
@@ -8610,6 +8617,7 @@ class PlaybackService : MediaLibraryService() {
 
 
     override fun onDestroy() {
+        StreamResolver.supportsHlsPlayback = false
         crossfade?.cancelAutoMixVisual()
         invalidateQueueUndo()
         queueUndoRestoreBatch = null

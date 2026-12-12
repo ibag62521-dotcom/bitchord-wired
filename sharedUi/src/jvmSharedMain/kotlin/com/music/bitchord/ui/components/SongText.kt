@@ -17,6 +17,7 @@ import androidx.compose.runtime.collectAsState
 import com.music.bitchord.data.UnplayableTracks
 import com.music.bitchord.sharedui.resources.Res
 import com.music.bitchord.sharedui.resources.track_not_playable
+import com.music.bitchord.sharedui.resources.track_temporarily_unavailable
 import org.jetbrains.compose.resources.stringResource
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
@@ -104,7 +105,7 @@ fun ExplicitSongTitle(
         if (unavailable) {
             Spacer(Modifier.width(6.dp))
             Text(
-                text = stringResource(Res.string.track_not_playable),
+                text = stringResource(if (expiry?.temporary == true) Res.string.track_temporarily_unavailable else Res.string.track_not_playable),
                 style = MaterialTheme.typography.labelSmall,
                 color = badgeColor.copy(alpha = badgeColor.alpha * 0.75f),
                 maxLines = 1,
