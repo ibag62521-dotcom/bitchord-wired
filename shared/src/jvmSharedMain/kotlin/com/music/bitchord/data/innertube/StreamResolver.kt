@@ -207,27 +207,27 @@ object StreamResolver {
                 TrackLog.w(
                     TAG,
                     "extractor fetch FAILED after ${MonotonicClock.nowMs() - requestStart}ms " +
-                        "${request.httpMethod()} ${request.url()}: ${e.javaClass.simpleName}: ${e.message}",
+                        "${request.httpMethod()} ${request.url().toHttpUrlOrNull()?.encodedPath ?: "unknown"}: ${e.javaClass.simpleName}",
                 )
                 throw e
             }
-            val took = MonotonicClock.nowMs() - requestStart
-            if (took > SLOW_FETCH_MS) {
-                TrackLog.w(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
-            } else {
-                TrackLog.d(TAG, "extractor fetch ${took}ms ${request.httpMethod()} ${request.url()}")
+            val headersAt = MonotonicClock.nowMs()
+            // Always release the response, including body-read exceptions and
+            // empty responses. Successful full reads return reusable sockets
+            // to the existing extractor pool; failed reads cannot leak them.
+            return response.use {
+                if (it.code == 429) {
+                    throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+                }
+                val body = it.body?.string()
+                val doneAt = MonotonicClock.nowMs()
+                val took = doneAt - requestStart
+                val endpoint = it.request.url.encodedPath
+                val message = "extractor fetch ${took}ms headers=${headersAt - requestStart}ms body=${doneAt - headersAt}ms ${request.httpMethod()} $endpoint"
+                if (took > SLOW_FETCH_MS) TrackLog.w(TAG, message)
+                else TrackLog.d(TAG, message)
+                Response(it.code, it.message, it.headers.toMultimap(), body, it.request.url.toString())
             }
-            if (response.code == 429) {
-                response.close()
-                throw ReCaptchaException("reCaptcha Challenge requested", request.url())
-            }
-            return Response(
-                response.code,
-                response.message,
-                response.headers.toMultimap(),
-                response.body?.string(),
-                response.request.url.toString(),
-            )
         }
     }
 

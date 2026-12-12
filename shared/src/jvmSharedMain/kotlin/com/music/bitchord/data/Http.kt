@@ -1,6 +1,12 @@
 package com.music.bitchord.data
 
 import okhttp3.ConnectionPool
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.Protocol
+import okhttp3.Response
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
@@ -9,6 +15,10 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.Source
 import okio.buffer
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -154,6 +164,90 @@ object Http {
             preparedClient ?: newClient().also { preparedClient = it }
         }
 
+    /**
+     * Only observe the actual selected route. Do not change DNS, TLS, proxy
+     * authentication or retry policy based on timing alone. Never log a full
+     * signed media URL, address, header, credential, or exception message.
+     */
+    private class WireGuardTiming(private val category: String) : EventListener() {
+        private val startedAt = MonotonicClock.nowMs()
+        private var dnsAt = 0L
+        private var dnsMs = 0L
+        private var connectAt = 0L
+        private var connectMs = 0L
+        private var tlsAt = 0L
+        private var tlsMs = 0L
+        private var connects = 0
+        private var acquisitions = 0
+        private var requestAt = 0L
+        private var reported = false
+
+        override fun dnsStart(call: Call, domainName: String) {
+            dnsAt = MonotonicClock.nowMs()
+        }
+
+        override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
+            if (dnsAt != 0L) dnsMs += MonotonicClock.nowMs() - dnsAt
+            dnsAt = 0L
+        }
+
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+            connects++
+            connectAt = MonotonicClock.nowMs()
+        }
+
+        private fun finishConnect() {
+            if (connectAt != 0L) connectMs += MonotonicClock.nowMs() - connectAt
+            connectAt = 0L
+        }
+
+        override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
+            finishConnect()
+        }
+
+        override fun connectFailed(
+            call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy,
+            protocol: Protocol?, ioe: IOException,
+        ) {
+            finishConnect()
+        }
+
+        override fun secureConnectStart(call: Call) {
+            tlsAt = MonotonicClock.nowMs()
+        }
+
+        override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+            if (tlsAt != 0L) tlsMs += MonotonicClock.nowMs() - tlsAt
+            tlsAt = 0L
+        }
+
+        override fun connectionAcquired(call: Call, connection: Connection) {
+            acquisitions++
+        }
+
+        override fun requestHeadersStart(call: Call) {
+            requestAt = MonotonicClock.nowMs()
+        }
+
+        override fun responseHeadersEnd(call: Call, response: Response) {
+            val elapsed = MonotonicClock.nowMs() - startedAt
+            if (reported || (elapsed < 750L && response.isSuccessful)) return
+            reported = true
+            log(elapsed, "HTTP ${response.code}")
+        }
+
+        override fun callFailed(call: Call, ioe: IOException) {
+            if (!reported && !call.isCanceled()) log(MonotonicClock.nowMs() - startedAt, ioe.javaClass.simpleName)
+        }
+
+        private fun log(elapsed: Long, status: String) {
+            val responseMs = if (requestAt != 0L) MonotonicClock.nowMs() - requestAt else 0L
+            // connectMs includes CONNECT/TLS on a new proxy connection; TLS
+            // is a nested measurement, not a number to add to connectMs.
+            TrackLog.d("BitChord", "WG HTTP $category total=${elapsed}ms dns=${dnsMs}ms connect=${connectMs}ms tls=${tlsMs}ms requestToHeaders=${responseMs}ms connects=$connects acquired=$acquisitions $status")
+        }
+    }
+
     private fun newClient(): OkHttpClient = OkHttpClient.Builder()
         .apply {
             if (startupRoute.kind != AppProxyKind.DIRECT) proxy(startupRoute.javaProxy())
@@ -161,6 +255,15 @@ object Http {
             // OkHttp answers *proxy* 407 challenges, never sends the credential
             // as an Authorization header to Google/YouTube origins.
             if (startupRoute.kind == AppProxyKind.WIREGUARD_LOCAL) {
+                eventListenerFactory { call ->
+                    val host = call.request().url.host
+                    when {
+                        host == "googlevideo.com" || host.endsWith(".googlevideo.com") -> WireGuardTiming("media")
+                        host == "youtube.com" || host.endsWith(".youtube.com") ||
+                            host == "youtubei.googleapis.com" -> WireGuardTiming("api")
+                        else -> EventListener.NONE
+                    }
+                }
                 proxyAuthenticator(okhttp3.Authenticator { _, response ->
                     val secret = startupProxyAuthorization ?: return@Authenticator null
                     if (response.request.header("Proxy-Authorization") == secret) {
