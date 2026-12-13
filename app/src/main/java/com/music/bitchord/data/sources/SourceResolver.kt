@@ -45,6 +45,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "BitChord"
+    private const val NEAR_SIMULTANEOUS_MS = 30L
     private data class RefusedCopy(val source: String, val target: TrackMatcher.Target)
     private val refusedCopies = ConcurrentHashMap<RefusedCopy, Long>()
     private data class OpeningKey(val source: String, val url: String, val headers: Map<String, String>, val manifest: Boolean)
@@ -1078,6 +1079,7 @@ object SourceResolver {
             }
             .toMutableList()
         var best: Pair<MusicSource, SourceStream>? = null
+        var settleUntil: Long? = null
         try {
             while (running.isNotEmpty()) {
                 val awaiting = suspend {
@@ -1085,10 +1087,15 @@ object SourceResolver {
                         running.forEach { candidate -> candidate.onAwait { candidate } }
                     }
                 }
-                val first = if (until == null) {
+                val deadline = settleUntil?.let { settle ->
+                    until?.let { minOf(it, settle) } ?: settle
+                } ?: until
+                // Drain completed answers even at the deadline; a scheduler
+                // tick must not make a simultaneous higher-quality answer lose.
+                val first = running.firstOrNull { it.isCompleted } ?: if (deadline == null) {
                     awaiting()
                 } else {
-                    withTimeoutOrNull(remainingMs(until)) { awaiting() } ?: break
+                    withTimeoutOrNull(remainingMs(deadline)) { awaiting() } ?: break
                 }
                 // Anything that crossed the line while that one was being waited
                 // on is already sitting there. Folding those in costs no time at
@@ -1110,7 +1117,16 @@ object SourceResolver {
                 // playing, and its caller explicitly requested every source's
                 // patient result. Let every source finish so a fast lower tier
                 // cannot cancel a later, better rendition.
-                if (best != null && !waitForAll) break
+                if (best != null && !waitForAll) {
+                    // A bounded, non-renewable grace lets near-simultaneous
+                    // answers be ranked without waiting for a slow catalogue.
+                    // Never extend the caller's original deadline.
+                    if (settleUntil == null) {
+                        settleUntil = System.nanoTime() + NEAR_SIMULTANEOUS_MS * 1_000_000L
+                    }
+                    val stopAt = minOf(settleUntil!!, until ?: Long.MAX_VALUE)
+                    if (remainingMs(stopAt) == 0L && running.none { it.isCompleted }) break
+                }
             }
         } finally {
             running.forEach { it.cancel() }
