@@ -169,16 +169,14 @@ object InnerTubeXResolver {
         expectSuccess = false
     }
 
-    private val visionBackoff = ShortClientBackoff { MonotonicClock.nowMs() }
+    private val visionBackoff get() = Http.visionPlayerHealth
+    private val visionProfiles = setOf("VISIONOS", "VISIONOS_0_1", "VISIONOS_SABR")
 
     fun clearClientBackoff() = visionBackoff.clear()
 
     private val logger = InnerTubeLogger { event ->
-        if (event.tag == "PlayerClientDirector" && event.message == "player request failed" &&
-            event.details["client"] == "VISIONOS" && event.details["exceptionType"] == "InnerTubeHttpException"
-        ) {
-            visionBackoff.recordFailure(Http.configuredRoute.kind.toString())
-        }
+        // HTTP health is observed by the shared transport. The library's
+        // generic request exception does not establish that a server sent 400.
         // Keep high-value diagnostics in optimized builds, without signed URLs or account data.
         val diagnostic = event.tag in setOf("YouTubeCipherService", "PlayerClientDirector", "InnerTubeExtractor") &&
             (event.message.contains("skipped by request") || event.message.contains("cipher pass deferred") ||
@@ -278,8 +276,9 @@ object InnerTubeXResolver {
         val startedAt = MonotonicClock.nowMs()
         val route = Http.configuredRoute.kind.toString()
         val baseExcluded = excludedFor(videoId) + skipClients
-        val deferVision = !uploaded && !premium && !requireM4a && !allowHls &&
-            preferredClient == null && "VISIONOS" !in baseExcluded && visionBackoff.shouldSkip(route)
+        val healthGeneration = visionBackoff.generation()
+        val deferVision = preferredClient == null &&
+            !baseExcluded.containsAll(visionProfiles) && visionBackoff.shouldSkip(route)
         if (deferVision) TrackLog.d(TAG, "VISIONOS temporarily deferred after repeated request failures", about = videoId)
         TrackLog.d(TAG, "ITX audio resolve start; library=0.11.8, route=${Http.configuredRoute.kind}, HLS=$allowHls, SABR disabled, excluded=${(excludedFor(videoId) + skipClients).size}", about = videoId)
         suspend fun attempt(exclusions: Set<String>) = extractor.extract(
@@ -299,7 +298,7 @@ object InnerTubeXResolver {
         val stream = try {
             if (deferVision) {
                 val preferred = try {
-                    attempt(baseExcluded + "VISIONOS")
+                    attempt(baseExcluded + visionProfiles)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -322,7 +321,7 @@ object InnerTubeXResolver {
             TrackLog.w(TAG, "ITX audio resolve returned no usable stream after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
             return null
         }
-        if (stream.clientName == "VISIONOS") visionBackoff.recordSuccess(route)
+        if (stream.clientName == "VISIONOS") visionBackoff.recordHttpSuccess(route, healthGeneration)
         TrackLog.d(TAG, "ITX audio resolve selected ${stream.profileId} after ${MonotonicClock.nowMs() - startedAt}ms", about = videoId)
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
@@ -386,7 +385,8 @@ object InnerTubeXResolver {
         innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
         val route = Http.configuredRoute.kind.toString()
         val baseExcluded = excludedFor(videoId) + skipClients
-        val deferVision = !ageRestricted && "VISIONOS" !in baseExcluded && visionBackoff.shouldSkip(route)
+        val healthGeneration = visionBackoff.generation()
+        val deferVision = !baseExcluded.containsAll(visionProfiles) && visionBackoff.shouldSkip(route)
         suspend fun attempt(exclusions: Set<String>) = extractor.extract(
             videoId = videoId,
             hints = ContentHints(
@@ -401,7 +401,7 @@ object InnerTubeXResolver {
         val stream = (if (deferVision) {
             TrackLog.d(TAG, "VISIONOS temporarily deferred for video lookup", about = videoId)
             val preferred = try {
-                attempt(baseExcluded + "VISIONOS")
+                attempt(baseExcluded + visionProfiles)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -413,7 +413,7 @@ object InnerTubeXResolver {
                 attempt(baseExcluded)
             }
         } else attempt(baseExcluded)) ?: return null
-        if (stream.clientName == "VISIONOS") visionBackoff.recordSuccess(route)
+        if (stream.clientName == "VISIONOS") visionBackoff.recordHttpSuccess(route, healthGeneration)
         // A live broadcast's video-only URL is a window that ends in seconds,
         // like its audio one; no picture beats a frozen one.
         val url = stream.videoUrl?.takeUnless(StreamResolver::isLiveUrl) ?: return null

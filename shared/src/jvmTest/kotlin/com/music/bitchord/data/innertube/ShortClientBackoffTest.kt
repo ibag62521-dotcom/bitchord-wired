@@ -43,6 +43,23 @@ class ShortClientBackoffTest {
         assertFalse(b.shouldSkip("wireguard"))
     }
 
+    @Test fun staleHttpResponsesCannotPoisonNewSession() {
+        val b = ShortClientBackoff { 1L }
+        val old = b.generation()
+        b.clear()
+        b.recordHttpFailure("wireguard", old)
+        b.recordHttpFailure("wireguard", old)
+        assertFalse(b.shouldSkip("wireguard"))
+        val current = b.generation()
+        b.recordHttpFailure("wireguard", current)
+        b.recordHttpFailure("wireguard", current)
+        assertTrue(b.shouldSkip("wireguard"))
+        b.recordHttpSuccess("wireguard", old)
+        assertTrue(b.shouldSkip("wireguard"))
+        b.recordHttpSuccess("wireguard", current)
+        assertFalse(b.shouldSkip("wireguard"))
+    }
+
     @Test fun isolatedFailuresDoNotBenchClient() {
         var time = 1L
         val b = ShortClientBackoff { time }

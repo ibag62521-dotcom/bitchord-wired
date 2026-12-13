@@ -1,5 +1,7 @@
 package com.music.bitchord.data
 
+import com.music.bitchord.data.innertube.ShortClientBackoff
+
 import okhttp3.ConnectionPool
 import okhttp3.Call
 import okhttp3.Connection
@@ -148,6 +150,27 @@ object Http {
     val configuredRoute: AppProxyRoute
         get() = startupRoute
 
+    internal val visionPlayerHealth = ShortClientBackoff { MonotonicClock.nowMs() }
+
+    /**
+     * Observe the real player response, including background extraction and
+     * both legacy/current visionOS profiles (client 101). Never manufacture
+     * an HTTP response, block a request, or treat a caption 400 as a player failure.
+     */
+    private val visionHealthInterceptor = okhttp3.Interceptor { chain ->
+        val request = chain.request()
+        val host = request.url.host
+        val isVisionPlayer = request.url.encodedPath == "/youtubei/v1/player" &&
+            request.header("X-YouTube-Client-Name") == "101" &&
+            (host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtubei.googleapis.com")
+        val generation = if (isVisionPlayer) visionPlayerHealth.generation() else null
+        val response = chain.proceed(request)
+        if (generation != null && response.code == 400) {
+            visionPlayerHealth.recordHttpFailure(startupRoute.kind.toString(), generation)
+        }
+        response
+    }
+
     @Synchronized
     fun configureAtStartup(route: AppProxyRoute, proxyAuthorization: String? = null) {
         check(preparedClient == null) { "Proxy changes require restarting BitChord" }
@@ -290,6 +313,7 @@ object Http {
         .retryOnConnectionFailure(true)
         .dispatcher(Dispatcher().apply { maxRequestsPerHost = 16 })
         .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .addInterceptor(visionHealthInterceptor)
         .addInterceptor(webDavInterceptor)
         .apply { if (USAGE_LOGGING_ENABLED) addNetworkInterceptor(usageInterceptor) }
         .build()

@@ -7,6 +7,18 @@ internal class ShortClientBackoff(private val now: () -> Long) {
     private var failures = 0
     private var firstAt = 0L
     private var until = 0L
+    private var epoch = 0L
+
+    @Synchronized fun generation(): Long = epoch
+
+    /** Only actual responses from the current session can affect its health. */
+    @Synchronized fun recordHttpFailure(key: String, generation: Long) {
+        if (generation == epoch) recordFailure(key)
+    }
+
+    @Synchronized fun recordHttpSuccess(key: String, generation: Long) {
+        if (generation == epoch) recordSuccess(key)
+    }
 
     @Synchronized fun recordFailure(key: String) {
         val time = now()
@@ -33,7 +45,10 @@ internal class ShortClientBackoff(private val now: () -> Long) {
     @Synchronized fun recordSuccess(key: String) {
         if (route == key) clear()
     }
-    @Synchronized fun clear() { route = null; failures = 0; firstAt = 0L; until = 0L }
+    @Synchronized fun clear() {
+        epoch++
+        route = null; failures = 0; firstAt = 0L; until = 0L
+    }
 
     private companion object {
         const val FAILURE_WINDOW_MS = 20_000L
