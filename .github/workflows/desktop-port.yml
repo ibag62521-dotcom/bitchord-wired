@@ -28,6 +28,48 @@ jobs:
           git rev-parse HEAD
           git -C upstream-desktop rev-parse HEAD
           rm -rf upstream-desktop
+      - name: Adapt desktop hosts to current shared Kotlin APIs
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          base = Path('desktopApp/src/main/kotlin/com/music/bitchord/desktop')
+          def edit(name, replacements):
+              p = base / name
+              s = p.read_text(encoding='utf-8')
+              for old, new in replacements:
+                  if s.count(old) != 1:
+                      raise RuntimeError(f'{name}: expected exactly one occurrence of {old!r}, got {s.count(old)}')
+                  s = s.replace(old, new, 1)
+              p.write_text(s, encoding='utf-8')
+          edit('DesktopApp.kt', [
+              ('onPrevious = ::playPrevious,\n                            onBlockedControl', 'onPrevious = ::playPrevious,\n                            previousRestarts = { playbackEngine.state.value.positionMs > BACK_RESTARTS_AFTER_MS },\n                            currentPlaybackSong = { selectedSong },\n                            onBlockedControl'),
+              ('                            leadHero = false,\n', ''),
+              ('when (entity.entityType) {\n                                    EntityType.TRACK', 'when (entity.entityType) {\n                                    EntityType.OTHER -> Unit\n                                    EntityType.TRACK'),
+          ])
+          edit('DesktopPlayerHost.kt', [
+              ('    override val legacyMeshGradient = MutableStateFlow(false)', '''    override val playerTheme = MutableStateFlow(com.music.bitchord.data.settings.PlayerTheme.DEFAULT)
+              override val showTotalDuration = MutableStateFlow(false)
+              override val hideLyricsPreview = MutableStateFlow(false)
+              override val showQueueHistory = MutableStateFlow(false)
+              override val hideStatusBar = MutableStateFlow(false)
+              override val streamCeilingOverride = MutableStateFlow<AudioQuality?>(null)
+              override val disableSpotifyCanvas = MutableStateFlow(false)
+              override val disableBlendEffects = MutableStateFlow(false)
+              override val showBestPart = MutableStateFlow(false)
+              override val showListenTogetherButton = MutableStateFlow(true)
+              override val automixDetail = MutableStateFlow<String?>(null)
+              override val smartMixView = MutableStateFlow<com.music.bitchord.data.settings.MixTransitionView?>(null)
+              override val smartMixProgress = MutableStateFlow(0f)
+              override val smartMixPreview = MutableStateFlow<com.music.bitchord.data.settings.MixTransitionView?>(null)
+              override fun setMixViewOpen(open: Boolean) { /* No desktop mix-preview provider yet. */ }'''),
+              ('        carriesHiRes = outputIsFloat == true || (outputBytesPerSample ?: 2) > 2 ||\n            (outputSampleRateHz ?: 0) > 48_000,\n', ''),
+          ])
+          edit('DesktopSharedPages.kt', [
+              ('override val homeRecentsViewType:', 'val homeRecentsViewType:'),
+              ('override fun setHomeRecentsViewType(', 'fun setHomeRecentsViewType('),
+          ])
+          PY
       - uses: actions/setup-java@v4
         with:
           java-version: '21'
