@@ -8,10 +8,12 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
     private var directHealthyUntil = 0L
     private var directSuccesses = 0
     private var lastDirectTrack: String? = null
+    private var slowDirectUntil = 0L
 
     @Synchronized fun hedgeDelayMs(id: String): Long = when {
         prefersNewPipe(id) -> 150L
         refusalWindowUntil > now() && recentRefusals >= 2 -> 200L
+        slowDirectUntil > now() -> 850L
         directSuccesses >= 2 && directHealthyUntil > now() -> 1_100L
         preferredInnerTube(id) != null -> 850L
         else -> 850L
@@ -46,6 +48,10 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
     @Synchronized fun forgetInnerTube(id: String) {
         innerTube.remove(id)
         resetDirectHealth()
+    }
+
+    @Synchronized fun recordSlowDirect() {
+        slowDirectUntil = now() + 30_000L
     }
 
     private fun resetDirectHealth() {
@@ -94,6 +100,7 @@ internal class PlaybackRouteMemory(private val now: () -> Long) {
         tracks.clear()
         profiles.clear()
         innerTube.clear()
+        slowDirectUntil = 0L
         resetDirectHealth()
         recentRefusals = 0
         refusalWindowUntil = 0L

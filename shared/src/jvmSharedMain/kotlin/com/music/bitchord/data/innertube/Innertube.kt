@@ -4,6 +4,7 @@ import com.music.bitchord.auth.normalizeDataSyncId
 import com.music.bitchord.data.DebugLog as Log
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.HttpTimeout
@@ -705,12 +706,39 @@ object Innertube {
             put("isAudioOnly", true)
         }
 
-    /** Timed caption transcript used as a last-resort lyrics source. */
-    suspend fun transcript(videoId: String): JsonObject = postMusic("get_transcript") {
-        // get_transcript expects a tiny protobuf: field 1, length, video id.
-        val bytes = byteArrayOf(10, videoId.toByteArray().size.toByte()) + videoId.toByteArray()
-        put("params", Base64.getEncoder().encodeToString(bytes))
-    }
+    // Keep read-only lyrics metadata separate from autoplay/radio requests.
+    // Never share it between accounts, channels, locales or sessions.
+    private data class LyricsMetadataKey(
+        val videoId: String, val session: Int, val cookie: String?,
+        val channel: ChannelSelection?, val language: String, val region: String,
+    )
+    private fun lyricsMetadataKey(videoId: String) = LyricsMetadataKey(
+        videoId, InnerTubeXResolver.sessionGeneration.value, cookie,
+        channelOverride, currentLanguage, currentRegion,
+    )
+    private val lyricNextMemory = RecentMetadata<LyricsMetadataKey, JsonObject> { com.music.bitchord.data.MonotonicClock.nowMs() }
+    private val transcriptMemory = RecentMetadata<LyricsMetadataKey, JsonObject> { com.music.bitchord.data.MonotonicClock.nowMs() }
+
+    suspend fun nextForLyrics(videoId: String): JsonObject =
+        lyricNextMemory.get(lyricsMetadataKey(videoId)) { next(videoId) to 30_000L }
+
+    /** A caption error must not become a permanent content or playback verdict. */
+    suspend fun transcript(videoId: String): JsonObject =
+        transcriptMemory.get(lyricsMetadataKey(videoId)) {
+            try {
+                postMusic("get_transcript") {
+                    val bytes = byteArrayOf(10, videoId.toByteArray().size.toByte()) + videoId.toByteArray()
+                    put("params", Base64.getEncoder().encodeToString(bytes))
+                } to 60_000L
+            } catch (e: ClientRequestException) {
+                if (e.response.status.value != 400) throw e
+                // Same malformed/unavailable transcript request is not worth
+                // repeating on every lyrics panel or prefetch. Other tracks
+                // and a new login remain free to try their own captions.
+                Log.d(TAG, "transcript HTTP 400; temporarily remembering miss for this video")
+                JsonObject(emptyMap()) to 120_000L
+            }
+        }
 
     suspend fun search(query: String, params: String? = null, anonymous: Boolean = true): JsonObject =
         if (anonymous) {

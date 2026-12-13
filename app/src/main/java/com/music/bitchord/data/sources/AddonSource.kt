@@ -96,7 +96,7 @@ class AddonSource(
      */
     private suspend fun admitted(what: String): Boolean {
         if (shutOut(what)) return false
-        val declared = refreshPolicy()
+        val declared = refreshPolicy(playbackLookup = true)
         if (shutOut(what)) return false
         if ((declared ?: live.bitchordAuth) != true) return true
         AddonAuth.standingRefusal()?.let { reason ->
@@ -123,8 +123,8 @@ class AddonSource(
      * Returns whether the addon is up to date by what was just read, or null
      * when nothing could be read and the stored answer has to stand.
      */
-    suspend fun refreshPolicy(): Boolean? =
-        client.manifest().fold(
+    suspend fun refreshPolicy(playbackLookup: Boolean = false): Boolean? =
+        client.manifest(playbackLookup = playbackLookup).fold(
             onSuccess = { manifest ->
                 recordPolicy(manifest)
                 manifest.requiresBitChordAuth

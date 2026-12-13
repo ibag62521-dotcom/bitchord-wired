@@ -32,6 +32,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import com.metrolist.innertubex.extraction.StreamResolveException
@@ -82,7 +83,7 @@ object MusicVideoEngine {
     private const val CATCH_UP_LAG_MS = 900L
     private const val CAUGHT_UP_DRIFT_MS = 250L
     private const val CATCH_UP_LEAD_MS = 150L
-    private const val CATCH_UP_BUFFER_MARGIN_MS = 500L
+    private const val CATCH_UP_BUFFER_MARGIN_MS = 1_500L
     private const val CATCH_UP_WAIT_MS = 750L
     private const val CATCH_UP_RETRY_MS = 3_000L
     private const val IGNORE_DRIFT_MS = 25L
@@ -116,7 +117,6 @@ object MusicVideoEngine {
     private var releaseJob: Job? = null
     private var bufferingSinceMs: Long? = null
     private var videoLoadAtMs: Long? = null
-    private var lastBufferCorrectionMs = 0L
     private var catchUpAttempted = false
     private var catchUpWaitingSinceMs: Long? = null
     private var lastCatchUpMs = 0L
@@ -244,21 +244,10 @@ object MusicVideoEngine {
                 if (playbackState == Player.STATE_READY && startedAt != null) {
                     val durationMs = SystemClock.elapsedRealtime() - startedAt
                     logVideoTiming("buffering ended durationMs=$durationMs")
-                    // Correct a meaningful new lag once per buffering episode, not on each sync tick.
-                    val audio = controller
-                    val exo = player
-                    if (audio != null && exo != null && audio.isPlaying &&
-                        audio.currentMediaItem?.toSong()?.videoId == loadedId &&
-                        audio.currentPosition - exo.currentPosition > 500L &&
-                        SystemClock.elapsedRealtime() - lastBufferCorrectionMs > 3_000L &&
-                        exo.bufferedPosition >= audio.currentPosition + 500L
-                    ) {
-                        lastBufferCorrectionMs = SystemClock.elapsedRealtime()
-                        catchUpAttempted = true
-                        lastCatchUpMs = SystemClock.elapsedRealtime()
-                        catchUpWaitingSinceMs = null
-                        seek(exo, audio.currentPosition, reason = "buffer_recovery")
-                    }
+                    // All automatic correction goes through sync's single
+                    // buffered-target check and cooldown. A second independent
+                    // seek on READY can discard the buffer we just recovered.
+                    sync()
                 }
             }
         }
@@ -343,6 +332,16 @@ object MusicVideoEngine {
     }
 
     private fun ensurePlayer(context: Context): ExoPlayer = player ?: ExoPlayer.Builder(context)
+        .setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                    DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                    1_500,
+                    2_500,
+                )
+                .build(),
+        )
         .build()
         .apply {
             volume = 0f
@@ -520,7 +519,6 @@ object MusicVideoEngine {
         loadedProfile = null
         bufferingSinceMs = null
         videoLoadAtMs = null
-        lastBufferCorrectionMs = 0L
         catchUpAttempted = false
         catchUpWaitingSinceMs = null
         lastCatchUpMs = 0L
@@ -581,7 +579,7 @@ object MusicVideoEngine {
         val now = SystemClock.elapsedRealtime()
         val target = audioPos + CATCH_UP_LEAD_MS
         val targetBuffered = exo.bufferedPosition >= target + CATCH_UP_BUFFER_MARGIN_MS
-        if (abs(drift) <= CAUGHT_UP_DRIFT_MS) {
+        if (abs(drift) <= CAUGHT_UP_DRIFT_MS && now - lastCatchUpMs >= CATCH_UP_RETRY_MS) {
             catchUpAttempted = false
             catchUpWaitingSinceMs = null
         }

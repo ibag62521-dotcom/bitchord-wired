@@ -129,7 +129,10 @@ object LyricsRepository {
         // Genius is a plain text web scraper. To preserve bandwidth and avoid rate-limiting,
         // it starts lazily and is only contacted if all higher-priority synced sources miss.
         val racing: List<Pair<LyricsSource, Deferred<Result?>>> = sequence.map { source ->
-            val startMode = if (source == LyricsSource.GENIUS) kotlinx.coroutines.CoroutineStart.LAZY else kotlinx.coroutines.CoroutineStart.DEFAULT
+            // Captions can only provide line timing. Ask them on demand instead
+            // of competing with audio and higher-priority providers on every track.
+            val startMode = if (source == LyricsSource.GENIUS || source == LyricsSource.YOUTUBE_TRANSCRIPT)
+                kotlinx.coroutines.CoroutineStart.LAZY else kotlinx.coroutines.CoroutineStart.DEFAULT
             source to async(Dispatchers.IO, start = startMode) {
                 onSourceStarted?.invoke(source)
                 try {
@@ -184,7 +187,10 @@ object LyricsRepository {
             // If we already found a line-synced or better result, skip Genius completely
             if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
 
-            val found = runCatching { await() }.getOrNull() ?: continue
+            if (lineSynced != null && source == LyricsSource.YOUTUBE_TRANSCRIPT) continue
+            val found = try { await() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null } ?: continue
             if (found.lines.any { it.isWordSynced }) return found
             if (found.lines.any { it.timeMs > 0 }) {
                 if (!prioritizeSyllableSync) return found

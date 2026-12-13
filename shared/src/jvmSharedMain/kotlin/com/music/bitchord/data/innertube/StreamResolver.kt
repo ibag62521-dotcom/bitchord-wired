@@ -714,6 +714,7 @@ object StreamResolver {
             TrackLog.w(TAG, "$label unavailable: ${e.javaClass.simpleName}", about = videoId)
             null
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             TrackLog.w(TAG, "$label failed: ${e.javaClass.simpleName}", about = videoId)
             null
         }
@@ -736,12 +737,16 @@ object StreamResolver {
         val directFinished = CompletableDeferred<Boolean>()
         val direct = resolverScope.async(TrackLog.about(videoId)) {
             var verified = false
+            val directStarted = MonotonicClock.nowMs()
             try {
                 val stream = timed("$videoId InnerTubeX") {
                     innerTubeXStreamAllowingUploads(videoId, playbackRejected = rejected, deferUploadGuess = true)
                 }
                 currentCoroutineContext().ensureActive()
                 verified = stream != null
+                if (MonotonicClock.nowMs() - directStarted > 1_500L) {
+                    routeMemory.recordSlowDirect()
+                }
                 stream
             } catch (e: CancellationException) {
                 throw e

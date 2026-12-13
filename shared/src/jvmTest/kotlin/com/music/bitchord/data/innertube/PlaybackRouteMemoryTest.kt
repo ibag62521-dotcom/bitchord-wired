@@ -38,6 +38,21 @@ class PlaybackRouteMemoryTest {
         assertEquals(850L, m.hedgeDelayMs("f"))
     }
 
+    @Test fun slowDirectTemporarilyDisablesLongerHedge() {
+        var time = 1L
+        val m = PlaybackRouteMemory { time }
+        m.confirmInnerTube("a", "WEB_REMIX__po")
+        m.confirmInnerTube("b", "WEB_REMIX__po")
+        assertEquals(1_100L, m.hedgeDelayMs("c"))
+        m.recordSlowDirect()
+        m.confirmInnerTube("c", "WEB_REMIX__po")
+        assertEquals(850L, m.hedgeDelayMs("d"))
+        time += 30_001L
+        m.confirmInnerTube("d", "WEB_REMIX__po")
+        m.confirmInnerTube("e", "WEB_REMIX__po")
+        assertEquals(1_100L, m.hedgeDelayMs("f"))
+    }
+
     @Test fun confirmedInnerTubeOnlyOverridesForSameTrack() {
         var time = 1L
         val m = PlaybackRouteMemory { time }
