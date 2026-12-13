@@ -44,6 +44,7 @@ jobs:
               p.write_text(s, encoding='utf-8')
           edit('DesktopApp.kt', [
               ('onPrevious = ::playPrevious,\n                            onBlockedControl', 'onPrevious = ::playPrevious,\n                            previousRestarts = { playbackEngine.state.value.positionMs > BACK_RESTARTS_AFTER_MS },\n                            currentPlaybackSong = { selectedSong },\n                            onBlockedControl'),
+              ('DesktopPlayerSettings.legacyMeshGradient.value = legacyMeshGradient', 'DesktopPlayerSettings.playerTheme.value = if (legacyMeshGradient) com.music.bitchord.data.settings.PlayerTheme.LEGACY else com.music.bitchord.data.settings.PlayerTheme.DEFAULT'),
               ('                            leadHero = false,\n', ''),
               ('when (entity.entityType) {\n                                    EntityType.TRACK', 'when (entity.entityType) {\n                                    EntityType.OTHER -> Unit\n                                    EntityType.TRACK'),
           ])
