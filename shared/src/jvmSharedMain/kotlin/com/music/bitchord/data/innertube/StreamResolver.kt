@@ -12,6 +12,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -46,6 +47,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamType
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -130,9 +132,64 @@ object StreamResolver {
     private const val EMPTY_NEXT_RESPONSE =
         """{"responseContext":{},"contents":{},"currentVideoEndpoint":{},"trackingParams":""}"""
 
+    /**
+     * Only the current synchronous extraction owns these calls. Cancelling a
+     * speculative loser must never cancel an unrelated playback or download.
+     */
+    private class ExtractionCalls {
+        private var cancelled = false
+        private val active = HashSet<okhttp3.Call>()
+
+        @Synchronized fun checkActive() {
+            if (cancelled) throw InterruptedIOException("Extraction cancelled")
+        }
+
+        @Synchronized fun register(call: okhttp3.Call) {
+            checkActive()
+            active.add(call)
+        }
+
+        @Synchronized fun unregister(call: okhttp3.Call) {
+            active.remove(call)
+        }
+
+        fun cancel() {
+            val pending = synchronized(this) {
+                cancelled = true
+                active.toList()
+            }
+            pending.forEach { it.cancel() }
+        }
+    }
+
+    private val extractionCalls = ThreadLocal<ExtractionCalls?>()
+
+    private suspend fun <T> withExtractionCalls(block: () -> T): T = coroutineScope {
+        val calls = ExtractionCalls()
+        val finished = AtomicBoolean(false)
+        val watcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished.get()) calls.cancel()
+            }
+        }
+        try {
+            withContext(Dispatchers.IO + extractionCalls.asContextElement(calls)) {
+                currentCoroutineContext().ensureActive()
+                block()
+            }
+        } finally {
+            finished.set(true)
+            watcher.cancel()
+        }
+    }
+
     /** NewPipe needs a Downloader; reuse the app's single OkHttp client. */
     private class OkHttpDownloader : Downloader() {
         override fun execute(request: Request): Response {
+            val owner = extractionCalls.get()
+            owner?.checkActive()
             // The `next` endpoint answers "what plays after this" — related
             // videos and the autoplay queue. `fetchPage()` asks for it
             // unconditionally while building a StreamExtractor, and this app
@@ -196,37 +253,41 @@ object StreamResolver {
             // JavaScript. Naming the request and its size is what makes the
             // difference between measuring the step and guessing at it.
             val requestStart = MonotonicClock.nowMs()
-            val response = try {
-                extractorClient.newCall(builder.build()).execute()
-            } catch (e: Exception) {
-                // The one that matters most, and the one a log written only on
-                // the way out never sees: a request that times out or is torn
-                // down produces no line at all, so an extraction killed by a
-                // single hung call looks like an extraction that was slow for
-                // no reason. Named here, then rethrown unchanged.
-                TrackLog.w(
-                    TAG,
-                    "extractor fetch FAILED after ${MonotonicClock.nowMs() - requestStart}ms " +
-                        "${request.httpMethod()} ${request.url().toHttpUrlOrNull()?.encodedPath ?: "unknown"}: ${e.javaClass.simpleName}",
-                )
-                throw e
-            }
-            val headersAt = MonotonicClock.nowMs()
-            // Always release the response, including body-read exceptions and
-            // empty responses. Successful full reads return reusable sockets
-            // to the existing extractor pool; failed reads cannot leak them.
-            return response.use {
-                if (it.code == 429) {
-                    throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+            val call = extractorClient.newCall(builder.build())
+            owner?.register(call)
+            try {
+                val response = try {
+                    call.execute()
+                } catch (e: Exception) {
+                    if (call.isCanceled()) {
+                        TrackLog.d(TAG, "extractor fetch cancelled")
+                    } else {
+                        TrackLog.w(
+                            TAG,
+                            "extractor fetch FAILED after ${MonotonicClock.nowMs() - requestStart}ms " +
+                                "${request.httpMethod()} ${request.url().toHttpUrlOrNull()?.encodedPath ?: "unknown"}: ${e.javaClass.simpleName}",
+                        )
+                    }
+                    throw e
                 }
-                val body = it.body?.string()
-                val doneAt = MonotonicClock.nowMs()
-                val took = doneAt - requestStart
-                val endpoint = it.request.url.encodedPath
-                val message = "extractor fetch ${took}ms headers=${headersAt - requestStart}ms body=${doneAt - headersAt}ms ${request.httpMethod()} $endpoint"
-                if (took > SLOW_FETCH_MS) TrackLog.w(TAG, message)
-                else TrackLog.d(TAG, message)
-                Response(it.code, it.message, it.headers.toMultimap(), body, it.request.url.toString())
+                val headersAt = MonotonicClock.nowMs()
+                // Release the response even after a body-read error.
+                return response.use {
+                    if (it.code == 429) {
+                        throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+                    }
+                    val body = it.body?.string()
+                    owner?.checkActive()
+                    val doneAt = MonotonicClock.nowMs()
+                    val took = doneAt - requestStart
+                    val endpoint = it.request.url.encodedPath
+                    val message = "extractor fetch ${took}ms headers=${headersAt - requestStart}ms body=${doneAt - headersAt}ms ${request.httpMethod()} $endpoint"
+                    if (took > SLOW_FETCH_MS) TrackLog.w(TAG, message)
+                    else TrackLog.d(TAG, message)
+                    Response(it.code, it.message, it.headers.toMultimap(), body, it.request.url.toString())
+                }
+            } finally {
+                owner?.unregister(call)
             }
         }
     }
@@ -1134,6 +1195,7 @@ object StreamResolver {
      * rather than a more favourable version of it.
      */
     private suspend fun probe(url: String): Probe {
+        currentCoroutineContext().ensureActive()
         val length = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -1168,6 +1230,7 @@ object StreamResolver {
                 return@withRequest Probe.OK
             }
             val requestStart = MonotonicClock.nowMs()
+            var readFinishedAt: Long? = null
             val verdict = try {
                 cancellableProbe(builder.build()) { response ->
                     val headersAt = MonotonicClock.nowMs()
@@ -1196,6 +1259,7 @@ object StreamResolver {
                                 "sent=${sentHeaders.keys.sorted()}",
                         )
                     }
+                    readFinishedAt = MonotonicClock.nowMs()
                     verdict
                 }
             } catch (e: CancellationException) {
@@ -1206,7 +1270,9 @@ object StreamResolver {
                 Probe.UNREACHABLE
             }
             currentCoroutineContext().ensureActive()
-            TrackLog.d(TAG, "TIMING strict media validation total=${MonotonicClock.nowMs() - requestStart}ms queue=${requestStart - queuedAt}ms verdict=$verdict")
+            val finishedAt = MonotonicClock.nowMs()
+            val cleanupMs = readFinishedAt?.let { finishedAt - it }
+            TrackLog.d(TAG, "TIMING strict media validation total=${finishedAt - requestStart}ms queue=${requestStart - queuedAt}ms cleanupMs=$cleanupMs verdict=$verdict")
             if (InnerTubeXResolver.sessionGeneration.value.toLong() != probeKey.session ||
                 !probeMemory.isCurrent(probeKey, flight)) {
                 Probe.UNREACHABLE
@@ -1407,7 +1473,7 @@ object StreamResolver {
      */
     private suspend fun liveHlsStream(videoId: String): Stream? = try {
         extractionGate.withLock {
-            withContext(Dispatchers.IO) {
+            withExtractionCalls {
                 val extractor = ServiceList.YouTube.getStreamExtractor(
                     "https://www.youtube.com/watch?v=$videoId",
                 )
@@ -1497,18 +1563,20 @@ object StreamResolver {
         videoId: String,
         select: (List<Pair<Int, AudioStream>>) -> AudioStream?,
     ): Stream = extractionGate.withLock {
-        withContext(Dispatchers.IO) {
+        withExtractionCalls {
             val waited = MonotonicClock.nowMs()
             val extractor = ServiceList.YouTube.getStreamExtractor(
                 "https://www.youtube.com/watch?v=$videoId",
             )
             extractor.fetchPage()
+            extractionCalls.get()?.checkActive()
             val candidates = extractor.audioStreams
                 // Progressive only — DASH/HLS entries carry a manifest, not a URL.
                 .filter {
                     !it.content.isNullOrBlank() &&
                         it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
                 }
+            extractionCalls.get()?.checkActive()
             val stream = select(candidates.map { it.averageBitrate to it })
                 ?: error("Track unavailable: no audio streams")
             TrackLog.d(

@@ -169,7 +169,7 @@ object Http {
      * authentication or retry policy based on timing alone. Never log a full
      * signed media URL, address, header, credential, or exception message.
      */
-    private class WireGuardTiming(private val category: String) : EventListener() {
+    private class WireGuardTiming(private val category: String, private val endpoint: String, private val client: String) : EventListener() {
         private val startedAt = MonotonicClock.nowMs()
         private var dnsAt = 0L
         private var dnsMs = 0L
@@ -244,7 +244,7 @@ object Http {
             val responseMs = if (requestAt != 0L) MonotonicClock.nowMs() - requestAt else 0L
             // connectMs includes CONNECT/TLS on a new proxy connection; TLS
             // is a nested measurement, not a number to add to connectMs.
-            TrackLog.d("BitChord", "WG HTTP $category total=${elapsed}ms dns=${dnsMs}ms connect=${connectMs}ms tls=${tlsMs}ms requestToHeaders=${responseMs}ms connects=$connects acquired=$acquisitions $status")
+            TrackLog.d("BitChord", "WG HTTP $category endpoint=$endpoint client=$client total=${elapsed}ms dns=${dnsMs}ms connect=${connectMs}ms tls=${tlsMs}ms requestToHeaders=${responseMs}ms connects=$connects acquired=$acquisitions $status")
         }
     }
 
@@ -256,11 +256,20 @@ object Http {
             // as an Authorization header to Google/YouTube origins.
             if (startupRoute.kind == AppProxyKind.WIREGUARD_LOCAL) {
                 eventListenerFactory { call ->
-                    val host = call.request().url.host
+                    val request = call.request()
+                    val host = request.url.host
+                    val endpoint = request.url.encodedPath.takeIf { it in setOf(
+                        "/youtubei/v1/player", "/youtubei/v1/browse", "/youtubei/v1/next",
+                        "/youtubei/v1/search", "/youtubei/v1/visitor_id", "/youtubei/v1/reel/reel_item_watch",
+                        "/youtubei/v1/get_transcript", "/youtubei/v1/log_event",
+                        "/api/stats/playback", "/api/stats/watchtime", "/videoplayback",
+                    ) } ?: "other"
+                    val client = request.header("X-YouTube-Client-Name")
+                        ?.takeIf { it.length in 1..8 && it.all(Char::isDigit) } ?: "unknown"
                     when {
-                        host == "googlevideo.com" || host.endsWith(".googlevideo.com") -> WireGuardTiming("media")
+                        host == "googlevideo.com" || host.endsWith(".googlevideo.com") -> WireGuardTiming("media", endpoint, client)
                         host == "youtube.com" || host.endsWith(".youtube.com") ||
-                            host == "youtubei.googleapis.com" -> WireGuardTiming("api")
+                            host == "youtubei.googleapis.com" -> WireGuardTiming("api", endpoint, client)
                         else -> EventListener.NONE
                     }
                 }

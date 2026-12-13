@@ -22,6 +22,22 @@ class PlaybackRouteMemoryTest {
         m.clear()
         assertEquals(850L, m.hedgeDelayMs("new"))
     }
+    @Test fun twoDistinctRecentDirectSuccessesTemporarilyExtendHedge() {
+        var time = 1L
+        val m = PlaybackRouteMemory { time }
+        m.confirmInnerTube("a", "WEB_REMIX__po")
+        m.confirmInnerTube("a", "WEB_REMIX__po")
+        assertEquals(850L, m.hedgeDelayMs("b"))
+        m.confirmInnerTube("b", "WEB_REMIX__po")
+        assertEquals(1_100L, m.hedgeDelayMs("c"))
+        time += 30_001L
+        assertEquals(850L, m.hedgeDelayMs("c"))
+        m.confirmInnerTube("c", "WEB_REMIX__po")
+        m.confirmInnerTube("d", "WEB_REMIX__po")
+        m.rejectProfile("e", "WEB_REMIX__po")
+        assertEquals(850L, m.hedgeDelayMs("f"))
+    }
+
     @Test fun confirmedInnerTubeOnlyOverridesForSameTrack() {
         var time = 1L
         val m = PlaybackRouteMemory { time }

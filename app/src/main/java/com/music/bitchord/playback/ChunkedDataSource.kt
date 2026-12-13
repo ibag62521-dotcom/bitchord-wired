@@ -1,7 +1,7 @@
 package com.music.bitchord.playback
 
 import android.net.Uri
-import android.util.Log
+import android.os.SystemClock
 import com.music.bitchord.data.TrackLog
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -12,6 +12,7 @@ import androidx.media3.datasource.TransferListener
 import com.music.bitchord.data.innertube.PlayerClient
 import com.music.bitchord.data.innertube.StreamResolver
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.io.EOFException
 
 /**
@@ -84,14 +85,7 @@ class ChunkedDataSource(
             try {
                 return upstream.open(dataSpec)
             } catch (e: Exception) {
-                if (e !is InterruptedIOException) {
-                    // `host` is null exactly when the URL was too broken to
-                    // parse, which is the case most in need of naming — so fall
-                    // back to the string itself rather than logging "null".
-                    val who = dataSpec.uri.host ?: dataSpec.uri.toString().take(120)
-                    TrackLog.w(TAG, "$who refused the stream: ${e.message}")
-                    report(dataSpec, e)
-                }
+                report(dataSpec, e, "stream open")
                 throw e
             }
         }
@@ -114,8 +108,12 @@ class ChunkedDataSource(
             .setPosition(position)
             .setLength(length)
             .build()
+        val started = SystemClock.elapsedRealtime()
         try {
             upstream.open(spec)
+            if (position == 0L) {
+                TrackLog.d(TAG, "TIMING initial range open=${SystemClock.elapsedRealtime() - started}ms bytes=$length")
+            }
         } catch (e: Exception) {
             // A failed open may still have acquired an upstream response.
             // Do not leave it open merely because chunkOpen was not set yet.
@@ -124,21 +122,7 @@ class ChunkedDataSource(
             } catch (closeError: Exception) {
                 if (closeError !== e) e.addSuppressed(closeError)
             }
-            // Which client minted the URL is the first thing worth knowing when
-            // a range is refused, and it isn't recoverable from anywhere else by
-            // the time this surfaces as a playback error. A cancelled read-ahead
-            // arrives here too and means nothing — see [AudioCache.prefetchQueue].
-            if (e !is InterruptedIOException) {
-                TrackLog.w(
-                    TAG,
-                    "range $position-${position + length - 1} refused for " +
-                        "${spec.uri.getQueryParameter("c")}: ${e.message}",
-                )
-                // This is the only place a refusal of the *real* fetch is seen.
-                // Left here it is just a failed track; handed back, it is the
-                // one piece of evidence that retiring the client rests on.
-                report(spec, e)
-            }
+            report(spec, e, "range $position-${position + length - 1}")
             throw e
         }
         chunkRemaining = length
@@ -152,9 +136,20 @@ class ChunkedDataSource(
      * [StreamResolver.onPlaybackRefused]. Anything that isn't a refusal, or
      * isn't from a client it models, costs nothing here.
      */
-    private fun report(spec: DataSpec, e: Exception) {
-        if (e is HttpDataSource.InvalidResponseCodeException) {
-            StreamResolver.onPlaybackRefused(spec.uri.toString(), e.responseCode)
+    private fun report(spec: DataSpec, e: Exception, operation: String) {
+        val causes = generateSequence<Throwable>(e) { it.cause?.takeIf { next -> next !== it } }.take(8).toList()
+        val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+        val client = spec.uri.getQueryParameter("c") ?: "unknown"
+        when {
+            http != null -> {
+                TrackLog.w(TAG, "$operation HTTP ${http.responseCode} client=$client")
+                StreamResolver.onPlaybackRefused(spec.uri.toString(), http.responseCode)
+            }
+            causes.any { it is SocketTimeoutException } ->
+                TrackLog.w(TAG, "$operation timed out client=$client")
+            causes.any { it is InterruptedIOException || it is InterruptedException } ->
+                TrackLog.d(TAG, "$operation interrupted client=$client")
+            else -> TrackLog.w(TAG, "$operation failed client=$client type=${e.javaClass.simpleName}")
         }
     }
 

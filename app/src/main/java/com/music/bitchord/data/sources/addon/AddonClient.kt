@@ -74,6 +74,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
 
     private val gatewayRetryAt = AtomicLong(0L)
     private val authenticationRetryAt = AtomicLong(0L)
+    private val manifestRetryAt = AtomicLong(0L)
 
     /** Skip automatic playback searches before even fetching their cached manifests. */
     fun playbackCoolingDown(): Boolean {
@@ -108,11 +109,21 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * the user is still looking at the URL they pasted, rather than the addon
      * being accepted and then silently returning nothing on every track.
      */
-    suspend fun manifest(): Result<AddonManifest> = manifests.get(
+    suspend fun manifest(playbackLookup: Boolean = false): Result<AddonManifest> = manifests.get(
         key = baseUrl,
         describe = { "▶ addon manifest(${redact(baseUrl)})" },
     ) {
-        fetch<AddonManifest>(manifestUrl(baseUrl)).mapCatching { manifest ->
+        val retryAt = manifestRetryAt.get()
+        if (playbackLookup && retryAt != 0L && retryAt - System.nanoTime() > 0L) {
+            return@get Result.failure(AddonUnavailable("Manifest temporarily unavailable; trying search directly"))
+        }
+        fetch<AddonManifest>(manifestUrl(baseUrl)).onFailure { failure ->
+            // The manifest is optional for search. Do not mark the entire
+            // addon down just because this one endpoint is failing.
+            if (failure is AddonUnavailable || failure is java.io.IOException) {
+                manifestRetryAt.set(System.nanoTime() + GATEWAY_PAUSE_NANOS)
+            }
+        }.onSuccess { manifestRetryAt.set(0L) }.mapCatching { manifest ->
             if (manifest.id.isBlank()) {
                 throw AddonException("That URL answered, but not with an addon manifest")
             }
@@ -255,7 +266,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
      * quality. See [atmosHint].
      */
     private suspend fun settingsFor(tier: String, stereoOnly: Boolean = false): Map<String, String> {
-        val manifest = manifest().getOrNull()
+        val manifest = manifest(playbackLookup = true).getOrNull()
         val declared = manifest?.settings.orEmpty()
         val params = LinkedHashMap<String, String>()
         declared.forEach { setting ->
@@ -532,6 +543,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         streams.clear()
         quietUntilMs = 0L
         gatewayRetryAt.set(0L)
+        manifestRetryAt.set(0L)
         authenticationRetryAt.set(0L)
         authRequired = false
     }
@@ -549,6 +561,7 @@ class AddonClient(rawBaseUrl: String, private val pickedQuality: String? = null)
         // An explicit retry may follow a renewed session or restored backend.
         authenticationRetryAt.set(0L)
         gatewayRetryAt.set(0L)
+        manifestRetryAt.set(0L)
         searches.clearCompleted()
         streams.clearCompleted()
     }

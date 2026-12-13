@@ -5745,14 +5745,13 @@ class PlaybackService : MediaLibraryService() {
                 TrackLog.d("BitChord", "upgrade abandoned: its stream was dropped while it was being proved")
                 return@withContext
             }
-            // Not fatal, just slower than intended, and worth being able to see
-            // in a log: the audition buffers ahead of a moving target and can
-            // only lose that race on a connection that is barely keeping up.
-            if (now.position > warmedThrough) {
-                TrackLog.d(
-                    "BitChord",
-                    "upgrade landing at ${now.position}ms, past the ${warmedThrough}ms warmed for it",
-                )
+            // Never cut working audio onto an already exhausted buffer.
+            // A shelved candidate can be offered again by the existing upgrade
+            // policy; the original audio stays audible in the meantime.
+            if (warmedThrough < now.position + RESUME_PLAYBACK_MS) {
+                QualityUpgrade.shelve(mediaId, stream)
+                TrackLog.d("BitChord", "upgrade shelved: insufficient warmed audio at ${now.position}ms (through ${warmedThrough}ms)")
+                return@withContext
             }
 
             // Read before the swap overwrites it — see [watchUpgrade]'s

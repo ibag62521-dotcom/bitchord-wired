@@ -115,6 +115,7 @@ object MusicVideoEngine {
     private var syncJob: Job? = null
     private var releaseJob: Job? = null
     private var bufferingSinceMs: Long? = null
+    private var videoLoadAtMs: Long? = null
     private var lastBufferCorrectionMs = 0L
     private var catchUpAttempted = false
     private var catchUpWaitingSinceMs: Long? = null
@@ -220,7 +221,9 @@ object MusicVideoEngine {
         override fun onRenderedFirstFrame() {
             _frameOn.value = top()
             _shownVideoId.value = loadedId
-            logVideoTiming("first frame rendered")
+            val elapsed = videoLoadAtMs?.let { SystemClock.elapsedRealtime() - it }
+            videoLoadAtMs = null
+            logVideoTiming("first frame rendered loadToFrameMs=$elapsed")
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -452,6 +455,7 @@ object MusicVideoEngine {
                 delay(100L)
             }
             if (loadedId != videoId || controller?.currentMediaItem?.toSong()?.videoId != videoId) return@launch
+            val resolveStarted = SystemClock.elapsedRealtime()
             val stream = try {
                 cachedStream(videoId, cap)
                     ?: resolve(videoId, cap)?.also { streams[videoId] = Triple(it, cap, System.currentTimeMillis()) }
@@ -473,7 +477,8 @@ object MusicVideoEngine {
                 if (loadedId == videoId) loadedId = null
                 return@launch
             }
-            if (loadedId != videoId) return@launch
+            if (loadedId != videoId || controller?.currentMediaItem?.toSong()?.videoId != videoId) return@launch
+            TrackLog.d(TAG, "video: lookup took ${SystemClock.elapsedRealtime() - resolveStarted}ms", about = videoId)
             // A catalogue track's "video" is its cover held still; nothing to show.
             if (stream == null || stream.aspect < MIN_VIDEO_ASPECT) {
                 noPicture += videoId
@@ -489,6 +494,7 @@ object MusicVideoEngine {
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
             loadedProfile = stream.profileId
             val start = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            videoLoadAtMs = SystemClock.elapsedRealtime()
             exo.setMediaSource(source, start)
             exo.playWhenReady = controller?.isPlaying == true
             exo.prepare()
@@ -513,6 +519,7 @@ object MusicVideoEngine {
         loadedId = null
         loadedProfile = null
         bufferingSinceMs = null
+        videoLoadAtMs = null
         lastBufferCorrectionMs = 0L
         catchUpAttempted = false
         catchUpWaitingSinceMs = null

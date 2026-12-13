@@ -6,10 +6,9 @@ import com.metrolist.innertubex.extraction.strategy.PoTokenProviderKind
 import com.music.bitchord.data.TrackLog
 import com.music.bitchord.data.MonotonicClock
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * One loaded BotGuard: a browser page that has run the challenge, holds an
@@ -49,7 +48,7 @@ class PoTokenGenerator(
 ) {
     private val TAG = "PoTokenGenerator"
 
-    private var webViewBadImpl = false // whether the platform's browser turned out to be unusable
+    @Volatile private var webViewBadImpl = false // whether the platform's browser turned out to be unusable
 
     private val webPoTokenGenLock = Mutex()
     private var webPoTokenSessionId: String? = null
@@ -58,6 +57,17 @@ class PoTokenGenerator(
     private data class TokenKey(val videoId: String, val sessionId: String, val cookie: String?)
     private data class RecentToken(val value: PoTokenResult, val until: Long)
     private val recentTokens = LinkedHashMap<TokenKey, RecentToken>()
+    private class TokenFlight(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val flights = HashMap<TokenKey, TokenFlight>()
+    private class TokenAttempt(var minter: PoTokenMinter? = null)
+
+    @Synchronized private fun acquireFlight(key: TokenKey): TokenFlight =
+        flights.getOrPut(key) { TokenFlight() }.also { it.users++ }
+
+    @Synchronized private fun releaseFlight(key: TokenKey, flight: TokenFlight) {
+        flight.users--
+        if (flight.users == 0 && flights[key] === flight) flights.remove(key)
+    }
 
     suspend fun getWebClientPoToken(videoId: String, sessionId: String, cookie: String? = null): PoTokenResult? {
         val supported = available()
@@ -66,14 +76,22 @@ class PoTokenGenerator(
             TrackLog.d(TAG, "WebView not available: supported=$supported, badImpl=$webViewBadImpl")
             return null
         }
+        val key = TokenKey(videoId, sessionId, cookie)
+        val flight = acquireFlight(key)
+        val attempt = TokenAttempt()
         return try {
-            withTimeout(POTOKEN_TIMEOUT_MS) {
-                getWebClientPoToken(videoId, sessionId, forceRecreate = false, cookie = cookie)
+            val result = withTimeoutOrNull(POTOKEN_TIMEOUT_MS) {
+                flight.mutex.withLock {
+                    getWebClientPoToken(videoId, sessionId, forceRecreate = false, cookie = cookie, attempt = attempt)
+                }
             }
-        } catch (e: TimeoutCancellationException) {
-            TrackLog.w(TAG, "poToken generation timed out after ${POTOKEN_TIMEOUT_MS}ms; proceeding without PoToken")
-            clearGenerator()
-            null
+            if (result == null) {
+                TrackLog.w(TAG, "poToken generation timed out after ${POTOKEN_TIMEOUT_MS}ms; proceeding without PoToken")
+                // A waiter that never minted anything cannot invalidate a
+                // shared page, and a late timeout cannot close its replacement.
+                attempt.minter?.let { clearGenerator(it) }
+            }
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: BadWebViewException) {
@@ -83,6 +101,8 @@ class PoTokenGenerator(
         } catch (e: Exception) {
             TrackLog.e(TAG, "PO token generation failed type=${e::class.simpleName ?: "unknown"}")
             throw e
+        } finally {
+            releaseFlight(key, flight)
         }
     }
 
@@ -90,8 +110,9 @@ class PoTokenGenerator(
         clearGenerator()
     }
 
-    private suspend fun clearGenerator() {
+    private suspend fun clearGenerator(expected: PoTokenMinter? = null) {
         webPoTokenGenLock.withLock {
+            if (expected != null && webPoTokenGenerator !== expected) return@withLock
             try {
                 webPoTokenGenerator?.close()
             } catch (error: Exception) {
@@ -108,7 +129,9 @@ class PoTokenGenerator(
         const val POTOKEN_TIMEOUT_MS = 8_000L
     }
 
-    private suspend fun getWebClientPoToken(videoId: String, sessionId: String, forceRecreate: Boolean, cookie: String?): PoTokenResult {
+    private suspend fun getWebClientPoToken(
+        videoId: String, sessionId: String, forceRecreate: Boolean, cookie: String?, attempt: TokenAttempt,
+    ): PoTokenResult {
         val key = TokenKey(videoId, sessionId, cookie)
         val (poTokenGenerator, streamingPot, hasBeenRecreated) =
             webPoTokenGenLock.withLock {
@@ -143,6 +166,7 @@ class PoTokenGenerator(
                 }
                 Triple(webPoTokenGenerator!!, webPoTokenStreamingPot!!, shouldRecreate)
             }
+        attempt.minter = poTokenGenerator
         val playerPot = try {
             poTokenGenerator.generatePoToken(videoId)
         } catch (throwable: Throwable) {
@@ -152,9 +176,11 @@ class PoTokenGenerator(
                 throw throwable
             } else {
                 TrackLog.e(TAG, "PO-token generation failed; recreating WebView")
-                return getWebClientPoToken(videoId = videoId, sessionId = sessionId, forceRecreate = true, cookie = cookie)
+                attempt.minter = null
+                return getWebClientPoToken(videoId = videoId, sessionId = sessionId, forceRecreate = true, cookie = cookie, attempt = attempt)
             }
         }
+        attempt.minter = null
         TrackLog.d(TAG, "PO token generated successfully")
         val result = PoTokenResult(
             playerRequestPoToken = streamingPot,
