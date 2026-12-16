@@ -1,26 +1,29 @@
-name: Upstream v1.11 merge check
+name: Upstream v1.11 conflict details
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/upstream-merge-check.yml']
+    branches: ['integration/v1.11']
 permissions:
   contents: read
 jobs:
-  merge-check:
+  inspect:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Fetch pinned upstream and inspect merge
+      - name: Inspect exact conflict hunks
         shell: bash
         run: |
           git fetch --no-tags https://github.com/kushagrasinghx/BitChord.git 2e7d9d3718bb143187a31696a71728050c5b863e
-          git merge-base HEAD FETCH_HEAD
           git -c user.name=merge-check -c user.email=merge-check@example.invalid merge --no-commit --no-ff FETCH_HEAD || true
-          git status --short
-          git diff --name-only --diff-filter=U | tee /tmp/conflicts.txt
-          git diff --stat
-          if test -s /tmp/conflicts.txt; then exit 1; fi
-          git rev-parse -q --verify MERGE_HEAD
+          git rev-parse --verify MERGE_HEAD
+          python3 - <<'PY'
+          import subprocess, pathlib, re
+          files = subprocess.check_output(['git','diff','--name-only','--diff-filter=U'],text=True).splitlines()
+          for f in files:
+              print('FILE:',f,flush=True)
+              s=pathlib.Path(f).read_text()
+              for m in re.finditer(r'^<<<<<<< .*?^>>>>>>> .*?$',s,re.M|re.S):
+                  print(m.group(),flush=True)
+          PY
