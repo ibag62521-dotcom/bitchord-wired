@@ -1,0 +1,26 @@
+name: Upstream v1.11 merge check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/upstream-merge-check.yml']
+permissions:
+  contents: read
+jobs:
+  merge-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pinned upstream and inspect merge
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/kushagrasinghx/BitChord.git 2e7d9d3718bb143187a31696a71728050c5b863e
+          git merge-base HEAD FETCH_HEAD
+          git -c user.name=merge-check -c user.email=merge-check@example.invalid merge --no-commit --no-ff FETCH_HEAD || true
+          git status --short
+          git diff --name-only --diff-filter=U | tee /tmp/conflicts.txt
+          git diff --stat
+          if test -s /tmp/conflicts.txt; then exit 1; fi
+          git rev-parse -q --verify MERGE_HEAD
