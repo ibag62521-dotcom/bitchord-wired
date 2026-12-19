@@ -153,6 +153,7 @@ jobs:
             echo '::error::The APK version name is missing or malformed.'
             exit 1
           fi
+          grep "^application-label:" <<< "$badging"
           if ! grep -Fx "application-label:'Bitchord Link'" <<< "$badging"; then
             echo '::error::The APK label is not Bitchord Link.'
             exit 1
