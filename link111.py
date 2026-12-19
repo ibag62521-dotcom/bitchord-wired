@@ -130,3 +130,119 @@ edit(p,'        InnerTubeXResolver.onProbed(found.profileId, playable = verdict 
 # Keep the Link launcher identity across every locale and icon alias.
 edit(a/'AndroidManifest.xml','android:label="@string/app_name"','android:label="Bitchord Link"',-1)
 edit(P('app/src/dev/AndroidManifest.xml'),'BitChord Dev','Bitchord Link')
+# A fresh install needs no proxy state migration or native engine preload.
+p=d/'proxy/AppProxyStore.kt'
+edit(p,'        val previous = prefs.getString("mode", null)', '''        if (!prefs.contains("mode") && !WireGuardProfileStore.hasProfile(context)) {
+            return AppProxyRoute.DIRECT
+        }
+        val previous = prefs.all["mode"] as? String ?: if (prefs.contains("mode")) {
+            return AppProxyRoute.FAIL_CLOSED
+        } else null''')
+p=d/'BitChordApplication.kt'
+edit(p,'        com.music.bitchord.proxy.AppWireGuard.install(this)','''        if (LinkStartup.begin(this)) return
+        LinkStartup.stage = "proxy"
+        com.music.bitchord.proxy.AppWireGuard.install(this)
+        LinkStartup.stage = "platform"''')
+edit(p,'        authStore = AuthStore(this)','''        LinkStartup.stage = "storage"
+        authStore = AuthStore(this)''')
+edit(p,'        AppSettings.init(this, authStore)','''        LinkStartup.stage = "preferences"
+        AppSettings.init(this, authStore)
+        LinkStartup.stage = "services"''')
+edit(p,'        backgroundInit.join()', '''        backgroundInit.join()
+        LinkStartup.stage = "activity"''')
+p=d/'MainActivity.kt'
+edit(p,'        super.onCreate(savedInstanceState)','''        super.onCreate(savedInstanceState)
+        if (LinkStartup.showIfNeeded(this)) return
+        LinkStartup.stage = "first screen"''')
+edit(p,'                applyPerformanceMode(highPerformance, performanceRefreshRate, composeView)','''                if (composeView.isAttachedToWindow) {
+                    try {
+                        applyPerformanceMode(highPerformance, performanceRefreshRate, composeView)
+                    } catch (_: IllegalArgumentException) {
+                        // Some displays reject a requested frame rate. Leave the system default.
+                    } catch (_: UnsupportedOperationException) {
+                        // Optional manufacturer display controls.
+                    }
+                }''')
+edit(p,'        setContent {','''        LinkStartup.watchFirstDraw(this)
+        setContent {''')
+(d/'LinkStartup.kt').write_text('''package com.music.bitchord
+
+import android.app.Activity
+import android.content.Context
+import android.widget.*
+import java.io.File
+
+/** One-shot, app-private startup report. No exception messages, arguments, URLs or settings. */
+internal object LinkStartup {
+    @Volatile var stage = "launch"
+    @Volatile private var watching = true
+    private var previous: String? = null
+
+    fun begin(context: Context): Boolean {
+        val report = File(context.noBackupFilesDir, "link-start-v1.txt")
+        if (report.isFile) {
+            previous = runCatching { report.bufferedReader().use { it.readText().take(3000) } }.getOrNull()
+            report.delete()
+            if (!previous.isNullOrBlank()) return true
+        }
+        val system = Thread.getDefaultUncaughtExceptionHandler() ?: return false
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                if (watching) runCatching {
+                    val detail = buildString {
+                        appendLine(BuildConfig.VERSION_NAME + " / " + stage)
+                        var issue: Throwable? = error
+                        repeat(4) {
+                            val current = issue ?: return@repeat
+                            appendLine(current.javaClass.name)
+                            current.stackTrace.take(7).forEach {
+                                appendLine(it.className + "." + it.methodName + " " + it.lineNumber)
+                            }
+                            issue = current.cause
+                        }
+                    }
+                    report.writeText(detail.take(3000))
+                }
+            } finally { system.uncaughtException(thread, error) }
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ watching = false }, 60000)
+        return false
+    }
+
+    fun watchFirstDraw(activity: Activity) {
+        activity.window.decorView.postDelayed({ watching = false }, 15000)
+    }
+
+    fun showIfNeeded(activity: Activity): Boolean {
+        val diagnostic = previous ?: return false
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 140, 48, 80)
+            addView(TextView(activity).apply {
+                textSize = 19f
+                setText("Bitchord Link 시작 오류")
+            })
+            addView(Button(activity).apply {
+                setText("앱 다시 시작")
+                setOnClickListener { com.music.bitchord.proxy.AppProxyRelaunchActivity.restartFrom(activity) }
+            })
+            addView(TextView(activity).apply {
+                setText(diagnostic)
+                setTextIsSelectable(true)
+            })
+        }
+        activity.setContentView(ScrollView(activity).apply { addView(layout) })
+        return true
+    }
+}
+''')
+edit(d/'MainActivity.kt','class MainActivity : AppCompatActivity() {','''class MainActivity : AppCompatActivity() {
+    private var performanceOverrideApplied = false''')
+edit(d/'MainActivity.kt','if (composeView.isAttachedToWindow) {','if (composeView.isAttachedToWindow && (highPerformance || performanceOverrideApplied)) {')
+edit(d/'MainActivity.kt','applyPerformanceMode(highPerformance, performanceRefreshRate, composeView)','''applyPerformanceMode(highPerformance, performanceRefreshRate, composeView)
+                        performanceOverrideApplied = highPerformance''')
+edit(d/'BitChordApplication.kt','if (LinkStartup.begin(this)) return','''if (LinkStartup.begin(this)) {
+            com.music.bitchord.data.proxy.ProxyRouter.setGlobal(
+                com.music.bitchord.data.proxy.ProxyConfig(enabled = true))
+            return
+        }''')
