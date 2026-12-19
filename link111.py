@@ -246,3 +246,84 @@ edit(d/'BitChordApplication.kt','if (LinkStartup.begin(this)) return','''if (Lin
                 com.music.bitchord.data.proxy.ProxyConfig(enabled = true))
             return
         }''')
+
+# Android Connect: isolate CIO's asynchronous rethrow from the launch coroutine.
+# Keep the normal desktop port when available and advertise the resolved fallback.
+p=d/'connect/LanConnect.kt'
+t=p.read_text()
+start=t.index('    private fun start() {')
+end=t.index('    private fun registerNsd()',start)
+module=t[t.index('                        install(WebSockets)',start):t.index('                    }.also { it.start',start)]
+p.write_text(t[:start]+'''    // Main-thread state. Discard late completions after a stop or restart.
+    private var listenerGeneration = 0L
+
+    private fun start() {
+        if (_enabled.value) return
+        val token = ++listenerGeneration
+        _enabled.value = true
+        scope.launch {
+            for (candidate in listOf(ConnectProtocol.DEFAULT_PORT, 0)) {
+                if (!_enabled.value) return@launch
+                var pending: EmbeddedServer<*, *>? = null
+                try {
+                    // CIO completes its startup deferred AND rethrows on its server job.
+                    // Use the supervised listener scope, not this launch's child job.
+                    val errors = kotlinx.coroutines.CoroutineExceptionHandler { _, cause ->
+                        if (cause is Error) throw cause
+                        Log.w(TAG, "CIO listener $candidate: ${cause.javaClass.simpleName}")
+                    }
+                    val listener = scope.embeddedServer(
+                        CIO, port = candidate, host = "0.0.0.0", parentCoroutineContext = errors
+                    ) {
+'''+module+'''                    }
+                    pending = listener
+                    listener.start(wait = false)
+                    val bound = listener.engine.resolvedConnectors().first().port
+                    check(bound in 1..65535)
+                    withContext(Dispatchers.Main) {
+                        if (token == listenerGeneration && _enabled.value) {
+                            server = listener
+                            pending = null
+                            port = bound
+                            Log.i(TAG, "listening on $bound")
+                            try { registerNsd() } catch (e: Exception) {
+                                Log.w(TAG, "Discovery unavailable: ${e.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                    return@launch
+                } catch (e: Exception) {
+                    if (!isActive) throw e
+                    Log.w(TAG, "Connect port $candidate unavailable: ${e.javaClass.simpleName}")
+                } finally {
+                    pending?.let { closeListener(it) }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (token == listenerGeneration) _enabled.value = false
+            }
+        }
+    }
+
+    private fun closeListener(listener: EmbeddedServer<*, *>) {
+        try { listener.stop(500, 1500) } catch (e: Exception) {
+            Log.w(TAG, "Connect cleanup: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun stop() {
+        ++listenerGeneration
+        _enabled.value = false
+        unregisterNsd()
+        sessions.values.forEach { it.close("off") }
+        val s = server
+        server = null
+        port = 0
+        if (s != null) scope.launch { closeListener(s) }
+        main.post { leavePeer(resumeHere = false) }
+    }
+
+'''+t[end:])
+# A crash recorded by a previous version must not bypass initialization on upgrade.
+edit(d/'LinkStartup.kt','if (!previous.isNullOrBlank()) return true','''if (previous?.startsWith(BuildConfig.VERSION_NAME + " / ") == true) return true
+            previous = null''')
