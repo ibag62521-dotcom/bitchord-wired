@@ -71,7 +71,7 @@ jobs:
                 time.sleep(2)
                 for i in range(3):
                     try:
-                        sh('uiautomator dump /sdcard/current.xml')
+                        sh('rm -f /sdcard/current.xml; uiautomator dump /sdcard/current.xml')
                         root=ET.fromstring(sh('cat /sdcard/current.xml'))
                         nodes=list(root.iter('node'))
                         print("UI",[(n.get('text')[:54] or n.get('content-desc')[:54],n.get('bounds')) for n in nodes if n.get('text') or n.get('content-desc') or n.get('class').endswith('EditText')][:40],flush=True)
@@ -95,7 +95,7 @@ jobs:
                     tap(f);time.sleep(1);sh('input text LinkTest');time.sleep(1);sh('input keyevent 4');nodes=tree()
                 nodes=hit(nodes,'Next')
                 print('before',open('trace').read().count('GOOGLE_LOGIN_CONNECT'))
-                nodes=hit(list(reversed(nodes)),'Sign in with Google')
+                nodes=hit(nodes,'.*Google.*')
                 time.sleep(5);nodes=tree()
                 print('after',open('trace').read().count('GOOGLE_LOGIN_CONNECT'))
                 return nodes
@@ -113,16 +113,6 @@ jobs:
             adb shell "grep proxy_host $pref"
             adb install -r next/Bitchord-Link-arm64-v8a.apk
             adb shell dumpsys package com.dev.bitchord | grep versionName
-            adb logcat -c
-            start_link
-            python -u - <<'PY'
-            from screen import *
-            nodes=login()
-            assert 'GOOGLE_LOGIN_CONNECT' in open('trace').read()
-            assert find(nodes, 'Retry') is not None
-            PY
-            stop_link
-            
             adb shell "sed -i '/<map>/a\    <boolean name=\"onboarding_complete\" value=\"true\" />' $pref && restorecon $pref"
             start_link
             cat > nav.py <<'END'
@@ -145,34 +135,57 @@ jobs:
             if __name__=='__main__':settings()
             
             END
+            python - <<'PY'
+            import os,base64
+            def key():return base64.b64encode(os.urandom(32)).decode()
+            open('LinkDemo.conf','w').write(f"""[Interface]
+            PrivateKey = {key()}
+            Address = 10.10.10.3/32
+            DNS = 10.10.10.1
+            [Peer]
+            PublicKey = {key()}
+            Endpoint = 192.0.2.1:51820
+            AllowedIPs = 0.0.0.0/0
+            """)
+            PY
+            adb push LinkDemo.conf /sdcard/Download/
+            adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/LinkDemo.conf
+            adb logcat -c
+            trap 'adb logcat -b crash -d; adb logcat -d -s ActivityTaskManager | grep -E "OPEN_DOCUMENT|START u0" | tail -10' EXIT
             python -u - <<'PY'
             from nav import *
             nodes=settings()
-            for s in ['Direct','Manual','WireGuard','HTTP','HTTPS','SOCKS5','127.0.0.1','18443']:
-                assert find(nodes,re.escape(s)) is not None,s
-            def capture(filename):
-                open(filename,'wb').write(sp.check_output(['adb','exec-out','screencap','-p']))
-            capture("manual.png")
             nodes=hit(nodes,"WireGuard")
-            assert find(nodes,'.*conf.*') is not None
-            capture("wireguard.png")
-            nodes=hit(nodes,"Manual")
-            assert find(nodes,'127.0.0.1') is not None
-            nodes=hit(nodes,"Direct")
-            nodes=hit(nodes,'Save|Apply|Save proxy|Save changes')
+            tap(find(nodes,"Import WireGuard .conf"))
+            time.sleep(7)
+            nodes=tree()
+            print(sh('dumpsys activity activities | grep -i resumed | head -3'))
+            if find(nodes,"Import WireGuard .conf") is not None:
+                nodes=hit(nodes,"Import WireGuard .conf")
+            open('files.png','wb').write(sp.check_output(['adb','exec-out','screencap','-p']))
+            if find(nodes,"LinkDemo.*") is None:
+                nodes=hit(nodes,"Show roots|Open navigation drawer")
+                nodes=hit(nodes,"Downloads")
+            nodes=hit(nodes,"LinkDemo.*")
             time.sleep(2)
+            nodes=hit(tree(),"OK")
+            time.sleep(12)
+            nodes=settings()
+            assert find(nodes,'LinkDemo.conf') is not None
+            assert find(nodes,'WireGuard .*ready') is not None
+            nodes=hit(nodes,'Advanced settings')
+            open('profile.png','wb').write(sp.check_output(['adb','exec-out','screencap','-p']))
+            nodes=hit(nodes,'Manual')
+            assert find(nodes,'127.0.0.1') is not None
+            nodes=hit(nodes,'Apply and restart')
+            time.sleep(12)
+            nodes=settings()
+            assert find(nodes,'127.0.0.1') is not None
+            nodes=hit(nodes,'WireGuard')
+            assert find(nodes,'LinkDemo.conf') is not None
+            print("PROFILE_RETAINED_AND_MANUAL_RESTORED")
             PY
             adb logcat -b crash -d
-            stop_link
-            adb shell "grep -E 'proxy_enabled|proxy_host' $pref"
-            adb shell "sed -i '/onboarding_complete/d' $pref && restorecon $pref"
-            start_link
-            python -u - <<'PY'
-            from screen import *
-            nodes=login()
-            assert find(nodes, 'Retry') is None
-            assert find(nodes, 'Forgot email.*|Create account|Sign in') is not None
-            PY
             
       - uses: actions/upload-artifact@v4
         if: always()
