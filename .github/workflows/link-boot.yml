@@ -9,6 +9,11 @@ jobs:
   boot:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50496420150
+          name: Bitchord-Link-1.11.1
       - run: sudo chmod 666 /dev/kvm
       - name: Boot Android 17
         run: |
@@ -26,68 +31,88 @@ jobs:
             timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
-            
+            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
+            for attempt in 1 2 3; do
+              adb root || true
+              sleep 3
+              adb wait-for-device
+              adb shell id
+              if adb shell id | grep -q 'uid=0'; then break; fi
+            done
             set -e
-            SDK=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
-            export PATH="$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1 | xargs dirname):$PATH"
-            curl -fsSL https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar -o w.aar
-            unzip -p w.aar classes.jar > w.jar
-            cat > AndroidManifest.xml <<'EOF'
-            <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.link.probe"><uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/><uses-permission android:name="android.permission.INTERNET"/><application android:theme="@android:style/Theme.Material.NoActionBar"><activity android:name=".Probe" android:exported="true"/></application></manifest>
-            EOF
-            cat > Probe.java <<'EOF'
-            package app.link.probe;
-            import android.webkit.*;
-            import android.util.Log;
-            import androidx.webkit.ProxyController;
-            import androidx.webkit.ProxyConfig;
-            public class Probe extends android.app.Activity {
-             public void onCreate(android.os.Bundle b) {
-              super.onCreate(b);
-              WebView w=new WebView(this); setContentView(w);
-              w.setWebViewClient(new WebViewClient(){
-                public void onReceivedHttpAuthRequest(WebView w,HttpAuthHandler h,String host,String realm){
-                  Log.i("LinkProbe","challenge "+host+" "+realm);
-                  if("127.0.0.1".equals(host)&&"App WireGuard".equals(realm))h.proceed("probe","test");else h.cancel();
-                }
-                public void onReceivedError(WebView w,WebResourceRequest r,WebResourceError e){ Log.i("LinkProbe",e.getDescription().toString()); }
-              });
-              ProxyController.getInstance().setProxyOverride(new ProxyConfig.Builder().addProxyRule("http://127.0.0.1:18385").removeImplicitRules().build(),getMainExecutor(),()->w.loadUrl("https://example.invalid/"));
-             }
-            }
-            EOF
-            mkdir out
-            javac -source 8 -target 8 -cp "$SDK:w.jar" -d out Probe.java
-            jar cf probe.jar -C out .
-            d8 --lib "$SDK" --min-api 26 w.jar probe.jar 2>err || { tail -20 err; exit 1; }
-            aapt package -f -M AndroidManifest.xml -I "$SDK" -F demo.apk
-            zip -q demo.apk classes.dex
-            keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -dname CN=Probe -storepass testing -keypass testing
-            apksigner sign --ks test.jks --ks-pass pass:testing demo.apk
-            adb install demo.apk
-            cat > proxy.py <<'PY'
+            cat > stub.py <<'PY'
             import socketserver
-            class H(socketserver.StreamRequestHandler):
-             def handle(self):
-              l=self.rfile.readline()
-              print(l,flush=True)
-              auth=False
-              for h in self.rfile:
-               if not h.strip(): break
-               if h.lower().startswith(b'proxy-authorization: basic '): auth=True
-              if auth:
-               print('PROXY_AUTH_RECEIVED',flush=True)
-               self.wfile.write(b'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-              else: self.wfile.write(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="App WireGuard"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-            socketserver.ThreadingTCPServer(('127.0.0.1',18385),H).serve_forever()
+            class Handler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    line=self.rfile.readline()
+                    if line.startswith(b"CONNECT accounts.google.com:443 "):print("GOOGLE_LOGIN_CONNECT",flush=True)
+                    if line.startswith(b"CONNECT music.youtube.com:443 "):print("MUSIC_CONNECT",flush=True)
+                    for l in self.rfile:
+                        if not l.strip():break
+                    self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            socketserver.ThreadingTCPServer(("127.0.0.1",18443), Handler).serve_forever()
             PY
-            python -u proxy.py > requests.log &
-            adb reverse tcp:18385 tcp:18385
-            adb logcat -c
-            adb shell am start -W app.link.probe/.Probe
-            sleep 12
+            python -u stub.py > trace &
+            adb reverse tcp:18443 tcp:18443
+            cat > screen.py <<'PY'
+            import subprocess as sp, time, xml.etree.ElementTree as ET, re, sys
+            def sh(*args):
+                return sp.check_output(['adb','shell',*map(str,args)],text=True)
+            def tree():
+                time.sleep(2)
+                for i in range(3):
+                    try:
+                        sh('uiautomator dump /sdcard/current.xml')
+                        root=ET.fromstring(sh('cat /sdcard/current.xml'))
+                        nodes=list(root.iter('node'))
+                        print("UI",[(n.get('text')[:54] or n.get('content-desc')[:54],n.get('bounds')) for n in nodes if n.get('text') or n.get('content-desc') or n.get('class').endswith('EditText')][:40],flush=True)
+                        return nodes
+                    except Exception:time.sleep(1)
+                return []
+            def tap(node):
+                x,y,r,b=map(int,re.findall(r'\d+',node.get('bounds')))
+                sh('input','tap',(x+r)//2,(y+b)//2)
+            def find(nodes,rx):
+                return next((n for n in nodes if re.fullmatch(rx,n.get('text') or n.get('content-desc') or '',re.I)),None)
+            def hit(nodes,rx):
+                n=find(nodes,rx)
+                if n is None:raise RuntimeError(rx)
+                tap(n)
+                return tree()
+            def login():
+                nodes=tree()
+                f=next((n for n in nodes if n.get('class').endswith('EditText')),None)
+                if f is not None:
+                    tap(f);time.sleep(1);sh('input text LinkTest');time.sleep(1);sh('input keyevent 4');nodes=tree()
+                nodes=hit(nodes,'Next')
+                print('before',open('trace').read().count('GOOGLE_LOGIN_CONNECT'))
+                nodes=hit(nodes,'.*Google.*')
+                time.sleep(5);nodes=tree()
+                print('after',open('trace').read().count('GOOGLE_LOGIN_CONNECT'))
+                return nodes
+            if __name__=='__main__':login()
+            PY
+            start_link(){
+             adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+             sleep 9
+            }
+            stop_link(){ adb shell am force-stop com.dev.bitchord; }
+            start_link
+            stop_link
+            pref=/data/data/com.dev.bitchord/shared_prefs/bitchord_settings.xml
+            adb shell "sed -i '/<map>/a\    <boolean name=\"proxy_enabled\" value=\"true\" /><string name=\"proxy_host\">127.0.0.1</string><int name=\"proxy_port\" value=\"18443\" />' $pref && restorecon $pref"
+            adb shell "grep proxy_host $pref"
+            start_link
+            python -u screen.py || adb logcat -b crash -d
+            stop_link
+            adb shell "sed -i '/<map>/a\    <boolean name=\"onboarding_complete\" value=\"true\" />' $pref && restorecon $pref"
+            start_link
+            python -u - <<'PY'
+            from screen import *
+            nodes=tree()
+            n=find(nodes,'Settings|Profile|Account|Open settings|Menu')
+            if n is not None:
+                tap(n); tree()
+            PY
             adb logcat -b crash -d
-            adb logcat -d -s LinkProbe
-            cat requests.log
-            grep -q PROXY_AUTH_RECEIVED requests.log
             
