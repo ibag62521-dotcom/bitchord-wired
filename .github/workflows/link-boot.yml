@@ -14,6 +14,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 50484874203
           name: Bitchord-Link-1.11.1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50496420150
+          name: Bitchord-Link-1.11.1
+          path: updated
       - run: sudo chmod 666 /dev/kvm
       - name: Boot Android 17
         run: |
@@ -39,6 +45,18 @@ jobs:
               adb shell id
               if adb shell id | grep -q 'uid=0'; then break; fi
             done
+            adb reverse tcp:47231 tcp:47231
+            adb reverse --list
+            adb logcat -c
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault || true
+            sleep 14
+            adb logcat -b crash -d | head -90
+            adb logcat -d -s BitChordConnect
+            adb shell pidof com.dev.bitchord || echo "old process exited"
+            adb shell am force-stop com.dev.bitchord
+            adb shell 'if [ -f /data/data/com.dev.bitchord/no_backup/link-start-v1.txt ]; then head -2 /data/data/com.dev.bitchord/no_backup/link-start-v1.txt; fi'
+            adb install -r updated/Bitchord-Link-arm64-v8a.apk
+            adb shell dumpsys package com.dev.bitchord | grep versionName
             check_start() {
               adb logcat -c
               adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
@@ -69,7 +87,13 @@ jobs:
                   [ "$port" = 47231 ] || continue
                 fi
                 adb forward tcp:17391 tcp:$port
-                curl -isSN --max-time 3 --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Sec-WebSocket-Version: 13' http://127.0.0.1:17391/connect > ws.out || true
+                python3 - <<'PY' > ws.out || true
+            import socket
+            with socket.create_connection(("127.0.0.1",17391), timeout=5) as s:
+                s.sendall(b"GET /connect HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                headers = s.makefile("rb")
+                print(headers.readline().decode().strip())
+            PY
                 head -1 ws.out
                 if grep -qE '^HTTP/1.1 101' ws.out; then
                   echo "Connect $1 WebSocket verified port=$port"
@@ -78,4 +102,9 @@ jobs:
               done
               return 1
             }
+            check_start busy
+            adb shell am force-stop com.dev.bitchord
+            check_start busy
+            adb shell am force-stop com.dev.bitchord
+            adb reverse --remove tcp:47231
             check_start free
