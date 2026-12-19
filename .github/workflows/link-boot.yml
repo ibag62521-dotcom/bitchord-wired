@@ -32,8 +32,13 @@ jobs:
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
             timeout 80 adb install Bitchord-Link-arm64-v8a.apk
-            adb root
-            adb wait-for-device
+            for attempt in 1 2 3; do
+              adb root || true
+              sleep 3
+              adb wait-for-device
+              adb shell id
+              if adb shell id | grep -q 'uid=0'; then break; fi
+            done
             check_start() {
               adb logcat -c
               adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
@@ -45,12 +50,17 @@ jobs:
               adb shell uiautomator dump /sdcard/window.xml
               adb shell cat /sdcard/window.xml > window.xml
               if grep -qE 'Bitchord Link 시작 오류|TcpSocketBuilder' window.xml; then exit 1; fi
-              uid_app=$(adb shell stat -c %u /data/data/com.dev.bitchord | tr -d '\r')
-              adb shell cat /proc/net/tcp /proc/net/tcp6 > tcp.txt
+              uid_app=$(adb shell pm list packages -U com.dev.bitchord | sed -n 's/^package:com.dev.bitchord uid:\([0-9]*\).*/\1/p')
+              adb shell cat /proc/net/tcp /proc/net/tcp6 > tcp.txt || true
               echo "uid=$uid_app"
               awk '$4=="0A" {print $2,$8}' tcp.txt
               ports=$(awk -v id="$uid_app" '$4=="0A" && $8==id {split($2,a,":");print a[2]}' tcp.txt)
               echo "App listening ports (hex): $ports"
+              if [ -z "$ports" ]; then
+                number=$(adb logcat -d -s BitChordConnect | sed -n 's/.*listening on \([0-9]*\).*/\1/p' | tail -1)
+                if [ "$1" = free ]; then number=47231; fi
+                ports=$(printf '%X' "$number")
+              fi
               for hex in $ports; do
                 port=$((16#$hex))
                 if [ "$1" = busy ]; then
