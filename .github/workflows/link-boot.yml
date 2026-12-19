@@ -1,0 +1,31 @@
+name: Link cold start
+on:
+  push:
+    branches: [test/link-start-1115]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50465349887
+          name: Bitchord-Link-1.11.1
+      - run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb shell getprop ro.product.cpu.abilist
+            adb install Bitchord-Link-arm64-v8a.apk
+            adb logcat -c
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.MainActivity
+            sleep 20
+            adb logcat -b crash -d
+            adb shell dumpsys activity activities | grep -i resumed
+            adb shell pidof com.dev.bitchord
