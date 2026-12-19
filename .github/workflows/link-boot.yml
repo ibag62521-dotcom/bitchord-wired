@@ -9,17 +9,6 @@ jobs:
   boot:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50484874203
-          name: Bitchord-Link-1.11.1
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50496420150
-          name: Bitchord-Link-1.11.1
-          path: updated
       - run: sudo chmod 666 /dev/kvm
       - name: Boot Android 17
         run: |
@@ -37,74 +26,68 @@ jobs:
             timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
-            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
-            for attempt in 1 2 3; do
-              adb root || true
-              sleep 3
-              adb wait-for-device
-              adb shell id
-              if adb shell id | grep -q 'uid=0'; then break; fi
-            done
-            adb reverse tcp:47231 tcp:47231
-            adb reverse --list
-            adb logcat -c
-            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault || true
-            sleep 14
-            adb logcat -b crash -d | head -90
-            adb logcat -d -s BitChordConnect
-            adb shell pidof com.dev.bitchord || echo "old process exited"
-            adb shell am force-stop com.dev.bitchord
-            adb shell 'if [ -f /data/data/com.dev.bitchord/no_backup/link-start-v1.txt ]; then head -2 /data/data/com.dev.bitchord/no_backup/link-start-v1.txt; fi'
-            adb install -r updated/Bitchord-Link-arm64-v8a.apk
-            adb shell dumpsys package com.dev.bitchord | grep versionName
-            check_start() {
-              adb logcat -c
-              adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
-              sleep 15
-              adb logcat -b crash -d
-              adb logcat -d -s BitChordConnect
-              adb shell pidof com.dev.bitchord
-              adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
-              adb shell uiautomator dump /sdcard/window.xml
-              adb shell cat /sdcard/window.xml > window.xml
-              if grep -qE 'Bitchord Link 시작 오류|TcpSocketBuilder' window.xml; then exit 1; fi
-              uid_app=$(adb shell pm list packages -U com.dev.bitchord | sed -n 's/^package:com.dev.bitchord uid:\([0-9]*\).*/\1/p')
-              adb shell cat /proc/net/tcp /proc/net/tcp6 > tcp.txt || true
-              echo "uid=$uid_app"
-              awk '$4=="0A" {print $2,$8}' tcp.txt
-              ports=$(awk -v id="$uid_app" '$4=="0A" && $8==id {split($2,a,":");print a[2]}' tcp.txt)
-              echo "App listening ports (hex): $ports"
-              if [ -z "$ports" ]; then
-                number=$(adb logcat -d -s BitChordConnect | sed -n 's/.*listening on \([0-9]*\).*/\1/p' | tail -1)
-                if [ "$1" = free ]; then number=47231; fi
-                ports=$(printf '%X' "$number")
-              fi
-              for hex in $ports; do
-                port=$((16#$hex))
-                if [ "$1" = busy ]; then
-                  [ "$port" != 47231 ] || continue
-                else
-                  [ "$port" = 47231 ] || continue
-                fi
-                adb forward tcp:17391 tcp:$port
-                python3 - <<'PY' > ws.out || true
-            import socket
-            with socket.create_connection(("127.0.0.1",17391), timeout=5) as s:
-                s.sendall(b"GET /connect HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
-                headers = s.makefile("rb")
-                print(headers.readline().decode().strip())
-            PY
-                head -1 ws.out
-                if grep -qE '^HTTP/1.1 101' ws.out; then
-                  echo "Connect $1 WebSocket verified port=$port"
-                  return 0
-                fi
-              done
-              return 1
+            
+            set -e
+            SDK=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
+            export PATH="$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1 | xargs dirname):$PATH"
+            curl -fsSL https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar -o w.aar
+            unzip -p w.aar classes.jar > w.jar
+            cat > AndroidManifest.xml <<'EOF'
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.link.probe"><uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/><uses-permission android:name="android.permission.INTERNET"/><application android:theme="@android:style/Theme.Material.NoActionBar"><activity android:name=".Probe" android:exported="true"/></application></manifest>
+            EOF
+            cat > Probe.java <<'EOF'
+            package app.link.probe;
+            import android.webkit.*;
+            import android.util.Log;
+            import androidx.webkit.ProxyController;
+            import androidx.webkit.ProxyConfig;
+            public class Probe extends android.app.Activity {
+             public void onCreate(android.os.Bundle b) {
+              super.onCreate(b);
+              WebView w=new WebView(this); setContentView(w);
+              w.setWebViewClient(new WebViewClient(){
+                public void onReceivedHttpAuthRequest(WebView w,HttpAuthHandler h,String host,String realm){
+                  Log.i("LinkProbe","challenge "+host+" "+realm);
+                  if("127.0.0.1".equals(host)&&"App WireGuard".equals(realm))h.proceed("probe","test");else h.cancel();
+                }
+                public void onReceivedError(WebView w,WebResourceRequest r,WebResourceError e){ Log.i("LinkProbe",e.getDescription().toString()); }
+              });
+              ProxyController.getInstance().setProxyOverride(new ProxyConfig.Builder().addProxyRule("http://127.0.0.1:18385").removeImplicitRules().build(),getMainExecutor(),()->w.loadUrl("https://example.invalid/"));
+             }
             }
-            check_start busy
-            adb shell am force-stop com.dev.bitchord
-            check_start busy
-            adb shell am force-stop com.dev.bitchord
-            adb reverse --remove tcp:47231
-            check_start free
+            EOF
+            mkdir out
+            javac -source 8 -target 8 -cp "$SDK:w.jar" -d out Probe.java
+            jar cf probe.jar -C out .
+            d8 --lib "$SDK" --min-api 26 w.jar probe.jar 2>err || { tail -20 err; exit 1; }
+            aapt package -f -M AndroidManifest.xml -I "$SDK" -F demo.apk
+            zip -q demo.apk classes.dex
+            keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -dname CN=Probe -storepass testing -keypass testing
+            apksigner sign --ks test.jks --ks-pass pass:testing demo.apk
+            adb install demo.apk
+            cat > proxy.py <<'PY'
+            import socketserver
+            class H(socketserver.StreamRequestHandler):
+             def handle(self):
+              l=self.rfile.readline()
+              print(l,flush=True)
+              auth=False
+              for h in self.rfile:
+               if not h.strip(): break
+               if h.lower().startswith(b'proxy-authorization: basic '): auth=True
+              if auth:
+               print('PROXY_AUTH_RECEIVED',flush=True)
+               self.wfile.write(b'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+              else: self.wfile.write(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="App WireGuard"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+            socketserver.ThreadingTCPServer(('127.0.0.1',18385),H).serve_forever()
+            PY
+            python -u proxy.py > requests.log &
+            adb reverse tcp:18385 tcp:18385
+            adb logcat -c
+            adb shell am start -W app.link.probe/.Probe
+            sleep 12
+            adb logcat -b crash -d
+            adb logcat -d -s LinkProbe
+            cat requests.log
+            grep -q PROXY_AUTH_RECEIVED requests.log
+            
