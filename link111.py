@@ -111,3 +111,19 @@ edit(P('app/build.gradle.kts'),'"BitChord Dev"','"Bitchord Link"')
 run=int(os.environ.get('GITHUB_RUN_NUMBER','1'))
 edit(P('build.gradle.kts'),'bitchordVersionCode"] = 47',f'bitchordVersionCode"] = {1010000+run}')
 edit(P('build.gradle.kts'),'bitchordVersionName"] = "1.11.1"',f'bitchordVersionName"] = "1.11.1.{run}"')
+copy(s/'innertube/PlaybackRouteMemory.kt')
+copy(P('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/PlaybackRouteMemoryTest.kt'))
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    private const val HEDGE_DELAY_MS = 1_500L','    private val routeMemory = PlaybackRouteMemory { MonotonicClock.nowMs() }')
+edit(p,'[HEDGE_DELAY_MS]', 'the adaptive start delay')
+edit(p,'        var hedge: Deferred<Probed?>? = null','''        // Keep the original head start for quality-sensitive requests.
+        val hedgeDelay = if (premiumAudio() || requireM4a) 1_500L else routeMemory.hedgeDelayMs(videoId)
+        var hedge: Deferred<Probed?>? = null''')
+edit(p,'HEDGE_DELAY_MS','hedgeDelay',2)
+edit(p,'        recent.clear()', '        recent.clear()\n        routeMemory.clear()')
+edit(p,'        recent.remove(videoId)','        routeMemory.forgetInnerTube(videoId)\n        recent.remove(videoId)')
+edit(p,'        InnerTubeXResolver.onProbed(found.profileId, playable = verdict == Probe.OK)','''        if (!uploaded && !requireM4a && !premiumAudio()) {
+            if (verdict == Probe.OK) routeMemory.confirmInnerTube(videoId, found.profileId)
+            if (verdict == Probe.REFUSED) routeMemory.rejectProfile(videoId, found.profileId)
+        }
+        InnerTubeXResolver.onProbed(found.profileId, playable = verdict == Probe.OK)''')
