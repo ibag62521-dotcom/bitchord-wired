@@ -7,6 +7,10 @@ permissions:
   contents: read
 jobs:
   boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [35, 37]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -14,18 +18,34 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 50465349887
           name: Bitchord-Link-1.11.1
+      - run: curl -fLsS https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/bitchord-link-v1.10.46/Bitchord-Link-arm64-v8a.apk -o old.apk
       - run: sudo chmod 666 /dev/kvm
       - uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
           script: |
             adb shell getprop ro.product.cpu.abilist
-            adb install Bitchord-Link-arm64-v8a.apk
+            adb root
+            adb wait-for-device
+            adb install old.apk
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.MainActivity
+            sleep 8
+            adb shell am force-stop com.dev.bitchord
+            adb shell ls /data/data/com.dev.bitchord/shared_prefs/
+            adb shell "sed -i '/onboarding_complete/d; /<map>/a\    <boolean name=\"onboarding_complete\" value=\"true\" />' /data/data/com.dev.bitchord/shared_prefs/bitchord_settings.xml"
+            adb shell grep onboarding /data/data/com.dev.bitchord/shared_prefs/bitchord_settings.xml
+            adb install -r Bitchord-Link-arm64-v8a.apk
+            adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
             adb logcat -c
             adb shell am start -W -n com.dev.bitchord/com.music.bitchord.MainActivity
             sleep 20
             adb logcat -b crash -d
             adb shell dumpsys activity activities | grep -i resumed
+            adb shell pidof com.dev.bitchord
+            adb shell am force-stop com.dev.bitchord
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 12
+            adb logcat -b crash -d
             adb shell pidof com.dev.bitchord
