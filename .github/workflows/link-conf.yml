@@ -1,0 +1,88 @@
+name: Link 1.11.1 Android
+on:
+  push:
+    branches: [build/link-1111-conf]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      PUBLISH_LINK_UPDATE: 'true'
+      WIREGUARD_REV: d03b7439f517eeed13d12edc1f922ee0e640cd13
+      WIREGUARD_GO: '1.26.10'
+      WIREGUARD_NDK: '28.2.13676358'
+      BITCHORD_LINK_SIGNER_SHA256: b15752f531b0708750f2d3c32113cf6838e9abf45909c3ec65a89504c910d3de
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kushagrasinghx/BitChord
+          ref: 99f43f42ae37dedf3f5f021b1ede437662198f7b
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: link
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+      # Native source is public and pinned. This compiles the userspace tunnel
+      # into the SAME APK; no Morphe patcher, prebuilt VPN app or VpnService.
+      - name: Checkout pinned WireGuard userspace source
+        uses: actions/checkout@v4
+        with:
+          repository: seo-rii/morphe-patches
+          ref: ${{ env.WIREGUARD_REV }}
+          path: wireguard-source
+          sparse-checkout: |
+            native/wireguard
+            scripts/build-wireguard-android.sh
+            LICENSE
+            NOTICE
+          sparse-checkout-cone-mode: false
+      - name: Restore cached WireGuard native libraries
+        id: wireguard-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            wireguard-source/native/wireguard/build/android/arm64-v8a/libmorphewireguard.so
+            wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so
+          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64-${{ hashFiles('link/.github/scripts/tune-wireguard-tcp.py') }}
+      - uses: actions/setup-go@v6
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.WIREGUARD_GO }}
+          cache: false
+      - name: Ensure the Android SDK and native build dependencies are installed
+        env:
+          WIREGUARD_CACHE_HIT: ${{ steps.wireguard-cache.outputs.cache-hit }}
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] &&
+             [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+            "$sdkmanager" --install "platforms;android-37.0"
+          fi
+          if [ "$WIREGUARD_CACHE_HIT" != true ]; then
+            "$sdkmanager" --install "ndk;$WIREGUARD_NDK"
+          fi
+      - name: Compile WireGuard native libraries on cache miss
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
+        run: |
+          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$WIREGUARD_NDK"
+          test -f "$ANDROID_NDK_HOME/source.properties"
+          python3 link/.github/scripts/tune-wireguard-tcp.py wireguard-source/native/wireguard "$RUNNER_TEMP/bitchord-wireguard-tcp"
+          bash wireguard-source/scripts/build-wireguard-android.sh arm64-v8a x86_64
+      - name: Bundle WireGuard and its license files
+        run: |
+          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
+          for abi in arm64-v8a x86_64; do
+            library="wireguard-source/native/wireguard/build/android/$abi/libmorphewireguard.so"
+            test -s "$library"
+            install -D -m 644 "$library" "app/src/main/jniLibs/$abi/libmorphewireguard.so"
+          done
+          mkdir -p app/src/main/assets/wireguard/licenses
+          cp wireguard-source/LICENSE wireguard-source/NOTICE app/src/main/assets/wireguard/licenses/
+          cp -a wireguard-source/native/wireguard/licenses/. app/src/main/assets/wireguard/licenses/
