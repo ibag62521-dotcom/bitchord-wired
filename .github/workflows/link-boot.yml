@@ -102,17 +102,27 @@ jobs:
             pref=/data/data/com.dev.bitchord/shared_prefs/bitchord_settings.xml
             adb shell "sed -i '/<map>/a\    <boolean name=\"proxy_enabled\" value=\"true\" /><string name=\"proxy_host\">127.0.0.1</string><int name=\"proxy_port\" value=\"18443\" />' $pref && restorecon $pref"
             adb shell "grep proxy_host $pref"
-            start_link
-            python -u screen.py || adb logcat -b crash -d
-            stop_link
             adb shell "sed -i '/<map>/a\    <boolean name=\"onboarding_complete\" value=\"true\" />' $pref && restorecon $pref"
             start_link
-            python -u - <<'PY'
+            cat > nav.py <<'END'
             from screen import *
-            nodes=tree()
-            n=find(nodes,'Settings|Profile|Account|Open settings|Menu')
-            if n is not None:
-                tap(n); tree()
-            PY
+            def settings():
+                nodes=hit(tree(),'Switch account')
+                if find(nodes,'Settings') is not None and not any(n.get('class').endswith('EditText') for n in nodes):
+                    nodes=hit(nodes,'Settings')
+                f=next((n for n in nodes if n.get('class').endswith('EditText')),None)
+                if f is None: f=find(nodes,'Search.*')
+                if f is not None:
+                    tap(f);time.sleep(1);sh('input text proxy');time.sleep(1);sh('input keyevent 4');nodes=tree()
+                else:
+                    for _ in range(6):
+                        if find(nodes,'Network') is not None:break
+                        sh('input swipe 155 489 155 192 500');nodes=tree()
+                    nodes=hit(nodes,'Network')
+                return hit(nodes,'Proxy')
+            if __name__=='__main__':settings()
+            
+            END
+            python -u nav.py
             adb logcat -b crash -d
             
