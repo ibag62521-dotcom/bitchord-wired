@@ -21,12 +21,12 @@ jobs:
           name: Bitchord-Link-1.11.1
           path: next
       - run: sudo chmod 666 /dev/kvm
-      - name: Boot Android 17
+      - name: Boot Android 15
         run: |
             export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
             export ANDROID_AVD_HOME="$HOME/.android/avd"
             mkdir -p "$ANDROID_AVD_HOME"
-            image="system-images;android-37.0;google_apis;x86_64"
+            image="system-images;android-35;google_apis;x86_64"
             sdkmanager "emulator" "$image" >/dev/null
             echo no | avdmanager create avd -n phone -p "$ANDROID_AVD_HOME/phone.avd" -k "$image" --force
             find "$HOME" -name phone.ini -print -exec cp -n {} "$ANDROID_AVD_HOME/" \; || true
