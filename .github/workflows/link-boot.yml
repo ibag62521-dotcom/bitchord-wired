@@ -8,25 +8,88 @@ permissions:
 jobs:
   boot:
     runs-on: ubuntu-latest
+    env:
+      WIREGUARD_REV: d03b7439f517eeed13d12edc1f922ee0e640cd13
+      WIREGUARD_GO: '1.26.10'
+      WIREGUARD_NDK: '28.2.13676358'
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: 50496420150
-          name: Bitchord-Link-1.11.1
+          repository: ibag62521-dotcom/bitchord-wired
+          ref: 2b45c3eb13438400f60fa3191a7782304e09b98f
+          persist-credentials: false
+          path: link
+      - name: Checkout pinned WireGuard userspace source
+        uses: actions/checkout@v4
+        with:
+          repository: seo-rii/morphe-patches
+          ref: ${{ env.WIREGUARD_REV }}
+          path: wireguard-source
+          sparse-checkout: |
+            native/wireguard
+            scripts/build-wireguard-android.sh
+            LICENSE
+            NOTICE
+          sparse-checkout-cone-mode: false
+      - name: Restore cached WireGuard native libraries
+        id: wireguard-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            wireguard-source/native/wireguard/build/android/arm64-v8a/libmorphewireguard.so
+            wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so
+          key: wireguard-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.WIREGUARD_REV }}-go${{ env.WIREGUARD_GO }}-ndk${{ env.WIREGUARD_NDK }}-arm64-x64-${{ hashFiles('link/.github/scripts/tune-wireguard-tcp.py') }}
+      - uses: actions/setup-go@v6
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.WIREGUARD_GO }}
+          cache: false
+      - name: Ensure the Android SDK and native build dependencies are installed
+        env:
+          WIREGUARD_CACHE_HIT: ${{ steps.wireguard-cache.outputs.cache-hit }}
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ] &&
+             [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+            "$sdkmanager" --install "platforms;android-37.0"
+          fi
+          if [ "$WIREGUARD_CACHE_HIT" != true ]; then
+            "$sdkmanager" --install "ndk;$WIREGUARD_NDK"
+          fi
+      - name: Compile WireGuard native libraries on cache miss
+        if: steps.wireguard-cache.outputs.cache-hit != 'true'
+        run: |
+          test "$(git -C wireguard-source rev-parse HEAD)" = "$WIREGUARD_REV"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$WIREGUARD_NDK"
+          test -f "$ANDROID_NDK_HOME/source.properties"
+          python3 link/.github/scripts/tune-wireguard-tcp.py wireguard-source/native/wireguard "$RUNNER_TEMP/bitchord-wireguard-tcp"
+          bash wireguard-source/scripts/build-wireguard-android.sh x86_64
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 50503622121
           name: Bitchord-Link-1.11.1
           path: next
+      - name: Package test-only native x64 variant with the exact release DEX
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          mkdir -p lib/x86_64
+          cp wireguard-source/native/wireguard/build/android/x86_64/libmorphewireguard.so lib/x86_64/
+          cp next/Bitchord-Link-arm64-v8a.apk native.apk
+          zip -q -0 native.apk lib/x86_64/libmorphewireguard.so
+          zipalign -P 16 -f 4 native.apk aligned.apk
+          keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -dname CN=Emulator -storepass testing -keypass testing
+          apksigner sign --ks test.jks --ks-pass pass:testing aligned.apk
+          for dex in classes.dex classes2.dex classes3.dex; do
+            cmp <(unzip -p next/Bitchord-Link-arm64-v8a.apk "$dex") <(unzip -p aligned.apk "$dex")
+          done
       - run: sudo chmod 666 /dev/kvm
-      - name: Boot Android 15
+      - name: Boot Android 17
         run: |
             export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
             export ANDROID_AVD_HOME="$HOME/.android/avd"
             mkdir -p "$ANDROID_AVD_HOME"
-            image="system-images;android-35;google_apis;x86_64"
+            image="system-images;android-37.0;google_apis;x86_64"
             sdkmanager "emulator" "$image" >/dev/null
             echo no | avdmanager create avd -n phone -p "$ANDROID_AVD_HOME/phone.avd" -k "$image" --force
             find "$HOME" -name phone.ini -print -exec cp -n {} "$ANDROID_AVD_HOME/" \; || true
@@ -37,7 +100,7 @@ jobs:
             timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
-            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
+            timeout 80 adb install --abi x86_64 aligned.apk
             for attempt in 1 2 3; do
               adb root || true
               sleep 3
@@ -111,7 +174,7 @@ jobs:
             pref=/data/data/com.dev.bitchord/shared_prefs/bitchord_settings.xml
             adb shell "sed -i '/<map>/a\    <boolean name=\"proxy_enabled\" value=\"true\" /><string name=\"proxy_host\">127.0.0.1</string><int name=\"proxy_port\" value=\"18443\" />' $pref && restorecon $pref"
             adb shell "grep proxy_host $pref"
-            adb install -r next/Bitchord-Link-arm64-v8a.apk
+            adb shell dumpsys package com.dev.bitchord | grep primaryCpuAbi
             adb shell dumpsys package com.dev.bitchord | grep versionName
             adb shell "sed -i '/<map>/a\    <boolean name=\"onboarding_complete\" value=\"true\" />' $pref && restorecon $pref"
             start_link
@@ -175,7 +238,7 @@ jobs:
             assert find(nodes,'WireGuard .*ready') is not None
             nodes=hit(nodes,'Advanced settings')
             open('profile.png','wb').write(sp.check_output(['adb','exec-out','screencap','-p']))
-            nodes=hit(nodes,'Manual')
+            nodes=hit(list(reversed(nodes)),'Manual')
             assert find(nodes,'127.0.0.1') is not None
             nodes=hit(nodes,'Apply and restart')
             time.sleep(12)
