@@ -69,7 +69,288 @@ jobs:
           7z x 'stock/$PLUGINSDIR/app-64.7z' -oapp >/dev/null
           npm install --no-audit --no-fund @electron/asar@4
           npx asar extract app/resources/app.asar src
-          ls app app/resources src src/out
-          cat src/package.json | head -45
-          which makensis || ls '/c/Program Files (x86)/NSIS' || true
-          grep -oE '.{0,30}whenReady.{0,70}' src/out/main.cjs | head
+          cat >'src/out/link.cjs' <<'END_SOURCE'
+          const {app,session,BrowserWindow,ipcMain,dialog,safeStorage,Menu}=require('electron')
+          const fs=require('fs'),path=require('path'),net=require('net'),crypto=require('crypto')
+          app.commandLine.appendSwitch('disable-quic')
+          let s,win,file,active,proc,auth,pending,busy=false,warning=''
+          const defaults={mode:'system',type:'http',host:'',port:'',user:'',pass:'',name:'',dns:'',mtu:'',conf:''}
+          function bridge(config){
+           return new Promise((resolve,reject)=>{
+           const user='link',pass=crypto.randomBytes(24).toString('hex')
+           const child=require('child_process').spawn(path.join(process.resourcesPath,'LinkTunnel.exe'),[],{windowsHide:true,stdio:['pipe','pipe','ignore']})
+           const timer=setTimeout(()=>bad(),12000)
+           function bad(msg){clearTimeout(timer);child.kill();reject(Error(msg||'터널 시작 실패'))}
+           child.on('error',()=>bad())
+           child.stdin.on('error',()=>bad())
+           child.on('exit',()=>{clearTimeout(timer);reject(Error('터널 종료'));if(proc===child){warning='터널이 종료됐습니다. 다시 적용하세요.';proc=null;auth=null;win?.webContents.send('warn',warning)}})
+           require('readline').createInterface({input:child.stdout}).once('line',line=>{
+           clearTimeout(timer);if(!/^\d+$/.test(line))return bad(line)
+           resolve({child,user,pass,host:'127.0.0.1',port:+line})
+           })
+           child.stdin.write(JSON.stringify({Config:config,User:user,Password:pass})+'\n')
+           })
+          }
+          function conf(c){
+           if(!c.conf)throw Error('먼저 .conf 파일을 선택하세요.')
+           let t=c.conf
+           if(c.dns&&!c.dns.split(',').every(a=>net.isIP(a.trim())))throw Error('DNS IP 주소를 확인하세요.')
+           if(c.mtu&&!/^\d{3,4}$/.test(c.mtu))throw Error('MTU 값을 확인하세요.')
+           for(const key of ['dns','mtu'])if(c[key])t=t.replace(new RegExp('^[ \\t]*'+key+'[ \\t]*=.*$','gim'),'').replace(/\[Interface\]/i,'[Interface]\n'+key+' = '+c[key])
+           return t
+          }
+          async function route(c,save){
+           let a=null,opt={mode:'system'}
+           if(c.mode==='manual'){
+           if(!['http','https','socks5'].includes(c.type)||!(/^([a-z0-9_-]+\.)*[a-z0-9_-]+$/i.test(c.host)||net.isIPv6(c.host))||!/^\d+$/.test(c.port)||+c.port<1||+c.port>65535)throw Error('호스트와 포트를 확인하세요.')
+           if(c.type==='socks5'&&(c.user||c.pass))throw Error('SOCKS5는 인증 없이 사용하세요.')
+           a=c
+           }else if(c.mode==='wg')a=await bridge(conf(c))
+           else if(c.mode!=='system')throw Error('연결 방식 오류')
+           if(a)opt={mode:'fixed_servers',proxyRules:(a.type||'http')+'://'+(net.isIPv6(a.host)?'['+a.host+']':a.host)+':'+a.port}
+           const prev=proc
+           try{
+           if(save)fs.writeFileSync(file+'.new',safeStorage.encryptString(JSON.stringify(c)))
+           await s.setProxy(opt)
+           }catch(e){a?.child?.kill();throw Error('설정 적용 실패. 저장 권한을 확인하세요.')}
+           active=c;proc=a?.child;auth=a;warning=''
+           prev?.stdin.end()
+           await s.closeAllConnections()
+           await s.clearAuthCache()
+           if(save)fs.renameSync(file+'.new',file)
+           for(const url of ['https://music.youtube.com','https://i.ytimg.com'])s.preconnect({url,numSockets:1})
+          }
+          function state(){const {pass,conf,...v}=active;return {...v,saved:!!pass,warning}}
+          function open(){
+           if(win){win.show();win.focus();return}
+           win=new BrowserWindow({width:540,height:740,minWidth:430,minHeight:510,title:'BitChord Link',backgroundColor:'#101115',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'panel.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,partition:'link-panel'}})
+           win.on('closed',()=>{win=null;pending=null})
+           win.webContents.on('will-navigate',e=>e.preventDefault())
+           win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
+           win.loadFile(path.join(__dirname,'panel.html'))
+          }
+          async function probe(label,url,speed=false){
+           const t=Date.now()
+           try{
+           const r=await s.fetch(url,{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(12000),redirect:'manual'})
+           let result='HTTP '+r.status+' · '+(Date.now()-t)+' ms'
+           if(speed&&r.ok){const b=await r.arrayBuffer();result=(b.byteLength*8/Math.max(Date.now()-t,1)/1000).toFixed(2)+' Mbps'}else await r.body?.cancel()
+           return label+'   '+result
+           }catch{return label+'   연결 실패'}
+          }
+          async function init(){
+           s=session.defaultSession
+           file=path.join(app.getPath('userData'),'link.dat')
+           app.on('login',(e,w,d,i,cb)=>{
+           if(i.isProxy&&auth&&i.host.replace(/^\[|\]$/g,'').toLowerCase()===auth.host.toLowerCase()&&+i.port===+auth.port){
+           e.preventDefault();if(auth.user&&d.firstAuthAttempt!==false)cb(auth.user,auth.pass);else cb()
+           }
+           })
+           app.on('will-quit',()=>proc?.stdin.end())
+           const first=!fs.existsSync(file)
+           try{await route(first?defaults:JSON.parse(safeStorage.decryptString(fs.readFileSync(file))),false)}
+           catch{active=defaults;warning='설정 복원 실패 · 다시 적용할 때까지 연결 차단';await s.setProxy({mode:'fixed_servers',proxyRules:'http://127.0.0.1:1'})}
+           ipcMain.handle('link',async(e,cmd,v)=>{
+           if(e.sender!==win?.webContents||e.senderFrame!==e.sender.mainFrame||busy)return {error:'잠시 후 다시 시도하세요.'}
+           busy=true
+           try{
+           if(cmd==='pick'){
+           const r=await dialog.showOpenDialog(win,{filters:[{name:'WireGuard',extensions:['conf']}],properties:['openFile']})
+           if(r.canceled)return {}
+           const p=r.filePaths[0]
+           if(fs.statSync(p).size>65536)throw Error('64 KiB 이하 파일만 지원합니다.')
+           pending={name:path.basename(p),conf:fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'')}
+           return {name:pending.name}
+           }
+           if(cmd==='save'){
+           const c={...active,...(pending||{})}
+           for(const k of ['mode','type','host','port','user','dns','mtu'])c[k]=String(v[k]).trim()
+           c.pass=v.pass||(!v.clear&&c.host===active.host&&c.port===active.port&&c.type===active.type&&c.user===active.user?active.pass:'')
+           await route(c,true);pending=null
+           }
+           if(cmd==='test')return {result:(await Promise.all([probe('Google 로그인','https://accounts.google.com/'),probe('YouTube Music','https://music.youtube.com/'),probe('Cloudflare','https://speed.cloudflare.com/__down?bytes=1000000',true)])).join('\n')}
+           return state()
+           }catch(err){return {error:err.code?'파일을 읽거나 저장할 수 없습니다.':err.message}}
+           finally{busy=false}
+           })
+           app.on('browser-window-created',(_,w)=>{
+           const wc=w.webContents
+           wc.on('before-input-event',(e,i)=>{if(i.type==='keyDown'&&i.control&&i.shift&&i.code==='KeyP'){e.preventDefault();open()}})
+           wc.on('context-menu',(_,p)=>{if(!p.isEditable&&wc.getURL().startsWith('app://bitchord/'))Menu.buildFromTemplate([{label:'네트워크 설정    Ctrl+Shift+P',click:open}]).popup({window:w})})
+           })
+           if(first||warning)setTimeout(open,1600)
+          }
+          module.exports={init,open,route,state}
+          
+          END_SOURCE
+          cat >'src/out/panel.cjs' <<'END_SOURCE'
+          const {ipcRenderer,contextBridge}=require('electron')
+          contextBridge.exposeInMainWorld('link',{run:(c,v)=>ipcRenderer.invoke('link',c,v),warn:f=>ipcRenderer.on('warn',(_,t)=>f(t))})
+          END_SOURCE
+          cat >'src/out/panel.html' <<'END_SOURCE'
+          <!doctype html><html lang="ko"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'self'"><title>BitChord Link</title>
+          <style>
+          *{box-sizing:border-box}body{color:#f7f7fa;background:#101115;margin:26px;font:14px/1.55 'Segoe UI','Malgun Gothic',sans-serif;color-scheme:dark}h1{font-size:28px;letter-spacing:-1px;margin:6px 0 16px}small{color:#9da8bc;letter-spacing:1px}b{color:#85e5cb}section{padding:17px;margin:14px 0;background:#1b1d24;border-radius:18px}button,input,select{font:inherit;padding:10px 12px;border-radius:11px;border:1px solid #383d4b;color:white;background:#12141a;width:100%;min-width:0}label{flex:1;min-width:0;color:#c8cdd9}input,select{margin-top:5px}button{cursor:pointer;background:#303441;font-weight:600}button:hover{filter:brightness(1.24)}button:disabled{opacity:.5;cursor:wait}#save,.on{background:#84e2c8;color:#102820;border-color:transparent}nav,div{display:flex;gap:8px;margin:10px 0}p{color:#b0b8c8;overflow-wrap:anywhere;margin:9px 0}output{white-space:pre-wrap;color:#a9d6ff;display:block;margin-top:12px;overflow-wrap:anywhere}#clear{width:auto}
+          </style>
+          <small>BITCHORD <b>LINK</b>　 /　 CTRL + SHIFT + P</small><h1>네트워크 설정</h1>
+          <b id="current"></b>
+          <nav><button id="system">시스템</button><button id="manual">수동 프록시</button><button id="wg">WireGuard</button></nav>
+          <section id="systemBox"><strong>Windows 설정 사용</strong><p>BitChord 전용 프록시를 끄고 시스템 연결 설정을 따릅니다.</p></section>
+          <section hidden id="manualBox"><label>프록시 유형<select id="type"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5 · 인증 없음</option></select></label>
+          <div><label style="flex:2">호스트<input id="host" placeholder="proxy.example.com"></label><label>포트<input id="port" placeholder="8080"></label></div>
+          <div><label>사용자 이름<input id="user" autocomplete="off"></label><label>비밀번호<input id="pass" type="password" autocomplete="off"></label></div>
+          <label><input id="clear" type="checkbox"> 저장된 비밀번호 지우기</label></section>
+          <section hidden id="wgBox"><button id="pick">＋　WireGuard .conf 불러오기</button><p id="filename"></p>
+          <div><label style="flex:2">DNS 주소<input id="dns" placeholder="파일 설정 사용"></label><label>MTU<input id="mtu" placeholder="기본값"></label></div>
+          <p>숫자 IP로 된 서버 한 개와 터널 DNS를 지원합니다. Windows 전체의 VPN 설정은 변경하지 않습니다.</p></section>
+          <div><button id="save">저장 및 적용</button><button id="test">현재 연결 테스트</button></div>
+          <p>적용 시 재생 중인 연결이 끊길 수 있습니다. 테스트는 로그인 페이지와 음악 사이트에 접속하고 Cloudflare에서 1 MB를 받습니다.</p>
+          <output id="msg" role="status"></output><script src="ui.js"></script></html>
+          END_SOURCE
+          cat >'src/out/ui.js' <<'END_SOURCE'
+          const $=id=>document.getElementById(id),modes=['system','manual','wg'],fields=['type','host','port','user','pass','dns','mtu']
+          let mode
+          function select(m){mode=m;for(const id of modes){$(id+'Box').hidden=id!==m;$(id).classList.toggle('on',id===m)}}
+          for(const id of modes)$(id).onclick=()=>select(id)
+          async function run(cmd){
+           const buttons=document.querySelectorAll('button,input,select')
+           buttons.forEach(b=>b.disabled=true)
+           $('msg').textContent='처리 중…'
+           try{
+           const r=await window.link.run(cmd,{mode,clear:$('clear').checked,...Object.fromEntries(fields.map(k=>[k,$(k).value]))})
+           if(r.error){$('msg').textContent=r.error;return}
+           if(cmd==='pick'){if(r.name){$('filename').textContent=r.name;$('dns').value=$('mtu').value=''}$('msg').textContent='';return}
+           if(cmd==='test'){$('msg').textContent=r.result;return}
+           select(r.mode)
+           for(const k of fields)$(k).value=r[k]||''
+           $('clear').checked=false;$('pass').placeholder=r.saved?'저장됨':'선택 사항'
+           $('filename').textContent=r.name||'선택한 파일 없음'
+           $('current').textContent=r.warning?'연결 차단':'적용 중　·　'+$(mode).textContent+(mode==='wg'?'  /  '+r.name:mode==='manual'?'  /  '+r.host:'')
+           $('msg').textContent=r.warning||(cmd==='save'?'설정을 적용했습니다. 연결 테스트로 접속을 확인하세요.':'')
+           }finally{buttons.forEach(b=>b.disabled=false)}
+          }
+          for(const k of ['pick','save','test'])$(k).onclick=()=>run(k)
+          window.link.warn(t=>{$('msg').textContent=t;$('current').textContent='터널 종료'})
+          run('read')
+          END_SOURCE
+          cat >'setup.nsi' <<'END_SOURCE'
+          Unicode true
+          RequestExecutionLevel user
+          Name "BitChord Link"
+          OutFile "BitChord-Link-1.11.0-win-x64.exe"
+          InstallDir "$LOCALAPPDATA\Programs\BitChord-Link"
+          SetCompressor /FINAL zlib
+          ShowInstDetails show
+          Page instfiles
+          UninstPage uninstConfirm
+          UninstPage instfiles
+          Section
+           SetOutPath "$INSTDIR"
+           File /r "app\*.*"
+           WriteUninstaller "$INSTDIR\Uninstall.exe"
+           CreateShortcut "$DESKTOP\BitChord Link.lnk" "$INSTDIR\BitChord Link.exe"
+           CreateShortcut "$SMPROGRAMS\BitChord Link.lnk" "$INSTDIR\BitChord Link.exe"
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayName" "BitChord Link"
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0"
+          SectionEnd
+          Section "Uninstall"
+           Delete "$DESKTOP\BitChord Link.lnk"
+           Delete "$SMPROGRAMS\BitChord Link.lnk"
+           DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink"
+           !include "remove.nsh"
+           Delete "$INSTDIR\Uninstall.exe"
+           RMDir "$INSTDIR"
+          SectionEnd
+          END_SOURCE
+          cat >'test.cjs' <<'END_SOURCE'
+          const {app,session,BrowserWindow}=require('electron')
+          const assert=require('assert'),fs=require('fs'),net=require('net')
+          const link=require('./link.cjs')
+          app.whenReady().then(async()=>{
+           await link.init()
+           link.open()
+           await new Promise(r=>setTimeout(r,2300))
+           const w=BrowserWindow.getAllWindows()[0]
+           assert((await w.webContents.executeJavaScript('document.getElementById("current").textContent')).includes('시스템'))
+           const s=session.defaultSession, config={...link.state(),pass:'',conf:''}
+           console.log('baseline',await s.resolveProxy('https://music.youtube.com'))
+           const seen=new Set()
+           const server=net.createServer(socket=>{socket.on('error',()=>{});socket.once('data',d=>{seen.add(d.toString().split(' ')[1]);socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')})})
+           await new Promise(r=>server.listen(0,'127.0.0.1',r))
+           const m={...config,mode:'manual',host:'127.0.0.1',port:String(server.address().port)}
+           for(const type of ['https','socks5','http']){
+           await link.route({...m,type},true)
+           const p=await s.resolveProxy('https://accounts.google.com')
+           console.log(type,p);assert(p.includes(':'+m.port))
+           }
+           for(const host of ['accounts.google.com','music.youtube.com','rr1.googlevideo.com']){
+           await s.fetch('https://'+host+'/',{signal:AbortSignal.timeout(4000)}).catch(()=>{})
+           assert(seen.has(host+':443'),host)
+           }
+           console.log('3/3 proxy targets')
+           const key=()=>require('crypto').randomBytes(32).toString('base64')
+           await link.route({...config,mode:'wg',conf:'[Interface]\nAddress=10.4.0.2/32\nDNS=10.4.0.1\nPrivateKey='+key()+'\n[Peer]\nPublicKey='+key()+'\nEndpoint=192.0.2.1:51820\nAllowedIPs=0.0.0.0/0'},true)
+           const p=await s.resolveProxy('https://music.youtube.com')
+           console.log('wg',p);assert(p.includes('127.0.0.1:'))
+           await link.route(config,true)
+           fs.writeFileSync('verified.txt','PASS')
+           app.quit()
+          }).catch(e=>{console.error(e);app.exit(1)})
+          setTimeout(()=>app.exit(2),40000)
+          END_SOURCE
+          cat >'patch.cjs' <<'END_SOURCE'
+          const fs=require('fs')
+          const p='src/out/main.cjs'
+          const s=fs.readFileSync(p,'utf8'),k='.whenReady().then(async () => {'
+          if(s.split(k).length!==2)throw Error('entry')
+          fs.writeFileSync(p,"require('./link.cjs');\n"+s.replace(k,k+"\nawait require('./link.cjs').init();"))
+          const pkg=require('./src/package.json')
+          pkg.name='bitchord-link'
+          pkg.productName='BitChord Link'
+          fs.writeFileSync('src/package.json',JSON.stringify(pkg))
+          const lines=[]
+          function scan(d){
+           for(const ent of fs.readdirSync('app/'+d,{withFileTypes:true})){
+           const sub=d+ent.name
+           if(ent.isDirectory())scan(sub+'/')
+           lines.push((ent.isDirectory()?'RMDir':'Delete')+' "$INSTDIR\\'+sub.replaceAll('/','\\')+'"')
+           }
+          }
+          scan('')
+          fs.writeFileSync('remove.nsh',lines.join('\n'))
+          END_SOURCE
+          mv app/BitChord.exe 'app/BitChord Link.exe'
+          cp -r payload/* app/resources/
+          cp -r wg/native/wireguard app/resources/tunnel-source
+          node patch.cjs
+          npx asar pack src app/resources/app.asar --unpack '*.node'
+          choco install nsis --no-progress -y
+          '/c/Program Files (x86)/NSIS/makensis.exe' -V2 setup.nsi
+          sha256sum BitChord-Link*.exe
+      - name: Install and launch
+        shell: pwsh
+        run: |
+          $exe=(Get-Item BitChord-Link*.exe).FullName
+          $result=Start-Process $exe -ArgumentList '/S' -PassThru -Wait
+          if($result.ExitCode -ne 0){throw 'install'}
+          $path="$env:LOCALAPPDATA\Programs\BitChord-Link\BitChord Link.exe"
+          $p=Start-Process $path -PassThru
+          Start-Sleep 12
+          Get-Process | Where-Object {$_.ProcessName -like '*BitChord*'} | Select-Object Id,MainWindowTitle
+          if ($p.HasExited) { throw 'launch' }
+          taskkill /T /F /PID $p.Id
+      - name: Verify routes in Electron
+        run: |
+          cp test.cjs src/out/main.cjs
+          npx asar pack src app/resources/app.asar --unpack '*.node'
+          'app/BitChord Link.exe' --user-data-dir="$(cygpath -w "$PWD/testprofile")" >checks.log 2>&1 || { cat checks.log; exit 1; }
+          cat checks.log
+          test -f verified.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: LinkSetup
+          path: BitChord-Link*.exe
+          compression-level: 0
+          retention-days: 3
