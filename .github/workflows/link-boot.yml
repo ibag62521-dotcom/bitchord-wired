@@ -7,10 +7,6 @@ permissions:
   contents: read
 jobs:
   boot:
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [35, 37]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -20,12 +16,15 @@ jobs:
           name: Bitchord-Link-1.11.1
       - run: curl -fLsS https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/bitchord-link-v1.10.46/Bitchord-Link-arm64-v8a.apk -o old.apk
       - run: sudo chmod 666 /dev/kvm
-      - uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: ${{ matrix.api }}
-          target: google_apis
-          arch: x86_64
-          script: |
+      - name: Boot Android 17
+        run: |
+            export PATH="$ANDROID_HOME/emulator:$PATH"
+            image="system-images;android-37.0;google_apis;x86_64"
+            sdkmanager "emulator" "$image" >/dev/null
+            echo no | avdmanager create avd -n phone -k "$image" --force
+            emulator -avd phone -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot -memory 4096 > /tmp/emulog 2>&1 &
+            timeout 320 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
+            adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
             adb root
             adb wait-for-device
