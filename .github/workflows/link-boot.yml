@@ -14,6 +14,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 50465349887
           name: Bitchord-Link-1.11.1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50484874203
+          name: Bitchord-Link-1.11.1
+          path: updated
       - run: sudo chmod 666 /dev/kvm
       - name: Boot Android 17
         run: |
@@ -32,15 +38,28 @@ jobs:
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
             timeout 80 adb install Bitchord-Link-arm64-v8a.apk
-            adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
-            adb shell wm size 1440x3120
-            adb shell wm density 560
-            sleep 3
+            adb root
+            adb wait-for-device
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 12
+            adb shell am force-stop com.dev.bitchord
+            adb install -r updated/Bitchord-Link-arm64-v8a.apk
             adb logcat -c
-            timeout 50 adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
-            sleep 20
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 15
             adb logcat -b crash -d
-            adb shell dumpsys activity activities | grep -i resumed
-            adb shell pidof com.dev.bitchord
-            adb shell uiautomator dump /sdcard/window.xml
-            adb shell cat /sdcard/window.xml | head -c 1500
+            adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
+            adb shell am force-stop com.dev.bitchord
+            adb shell 'cd /data/data/com.dev.bitchord/no_backup && echo LINK_SAMPLE_ONLY > link-start-v1.txt && chmod 644 link-start-v1.txt && restorecon link-start-v1.txt'
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 6
+            adb logcat -b crash -d
+            adb shell uiautomator dump /sdcard/demo.xml
+            adb shell cat /sdcard/demo.xml | grep -o LINK_SAMPLE_ONLY
+            adb shell am force-stop com.dev.bitchord
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 15
+            adb logcat -b crash -d
+            adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
+            adb shell uiautomator dump /sdcard/after.xml
+            ! adb shell cat /sdcard/after.xml | grep -q LINK_SAMPLE_ONLY
