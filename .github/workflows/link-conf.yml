@@ -190,6 +190,36 @@ jobs:
           name: Bitchord-Link-1.11.1
           path: private-download/*
           if-no-files-found: error
+      - name: Prepare verified transfer chunks
+        run: mkdir chunks && split -b 16M -d private-download/Bitchord-Link-arm64-v8a.apk chunks/link.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-A
+          path: chunks/link.00
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-B
+          path: chunks/link.01
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-C
+          path: chunks/link.02
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-D
+          path: chunks/link.03
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-E
+          path: chunks/link.04
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-F
+          path: chunks/link.05
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Link-part-G
+          path: chunks/link.06
       - if: always()
         run: rm -f keystore.properties "$RUNNER_TEMP/bitchord-link.p12"
       - name: Test shared proxy and adaptive playback
