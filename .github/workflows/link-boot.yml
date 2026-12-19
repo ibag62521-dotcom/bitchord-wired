@@ -18,9 +18,14 @@ jobs:
       - name: Boot Android 17
         run: |
             export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-            image="system-images;android-37.2;google_apis;x86_64"
+            export ANDROID_AVD_HOME="$HOME/.android/avd"
+            mkdir -p "$ANDROID_AVD_HOME"
+            image="system-images;android-37.0;google_apis;x86_64"
             sdkmanager "emulator" "$image" >/dev/null
-            echo no | avdmanager create avd -n phone -k "$image" --force
+            echo no | avdmanager create avd -n phone -p "$ANDROID_AVD_HOME/phone.avd" -k "$image" --force
+            find "$HOME" -name phone.ini -print -exec cp -n {} "$ANDROID_AVD_HOME/" \; || true
+            emulator -list-avds
+            test -f "$ANDROID_AVD_HOME/phone.ini" || echo "path=$ANDROID_AVD_HOME/phone.avd" > "$ANDROID_AVD_HOME/phone.ini"
             adb start-server
             emulator -avd phone -no-window -no-audio -gpu swiftshader -no-boot-anim -no-snapshot -memory 4096 > /tmp/emulog 2>&1 &
             timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
