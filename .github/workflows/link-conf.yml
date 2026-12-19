@@ -191,36 +191,6 @@ jobs:
           name: Bitchord-Link-1.11.1
           path: private-download/*
           if-no-files-found: error
-      - name: Prepare verified transfer chunks
-        run: mkdir chunks && split -b 16M -d private-download/Bitchord-Link-arm64-v8a.apk chunks/link.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-A
-          path: chunks/link.00
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-B
-          path: chunks/link.01
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-C
-          path: chunks/link.02
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-D
-          path: chunks/link.03
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-E
-          path: chunks/link.04
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-F
-          path: chunks/link.05
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Link-part-G
-          path: chunks/link.06
       - if: always()
         run: rm -f keystore.properties "$RUNNER_TEMP/bitchord-link.p12"
       - name: Test shared proxy and adaptive playback
@@ -247,3 +217,77 @@ jobs:
           go-version: '1.26.10'
           cache: false
       - run: cd native/wireguard && go test -v -count=1 .
+
+  launch:
+    needs: android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bitchord-Link-1.11.1
+      - run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install Bitchord-Link-arm64-v8a.apk
+            adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
+            adb logcat -c
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 18
+            adb logcat -b crash -d
+            adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
+            adb shell pidof com.dev.bitchord
+            adb shell am force-stop com.dev.bitchord
+            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 12
+            adb logcat -b crash -d
+            adb shell pidof com.dev.bitchord
+            adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
+  launch17:
+    needs: android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bitchord-Link-1.11.1
+      - run: sudo chmod 666 /dev/kvm
+      - name: Boot Android 17
+        run: |
+            export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+            export ANDROID_AVD_HOME="$HOME/.android/avd"
+            mkdir -p "$ANDROID_AVD_HOME"
+            image="system-images;android-37.0;google_apis;x86_64"
+            sdkmanager "emulator" "$image" >/dev/null
+            echo no | avdmanager create avd -n phone -p "$ANDROID_AVD_HOME/phone.avd" -k "$image" --force
+            find "$HOME" -name phone.ini -print -exec cp -n {} "$ANDROID_AVD_HOME/" \; || true
+            emulator -list-avds
+            test -f "$ANDROID_AVD_HOME/phone.ini" || echo "path=$ANDROID_AVD_HOME/phone.avd" > "$ANDROID_AVD_HOME/phone.ini"
+            adb start-server
+            emulator -avd phone -no-window -no-audio -gpu swiftshader -no-boot-anim -no-snapshot -memory 4096 > /tmp/emulog 2>&1 &
+            timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
+            adb shell input keyevent 82
+            adb shell getprop ro.product.cpu.abilist
+            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
+            adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
+            adb shell wm size 1440x3120
+            adb shell wm density 560
+            sleep 3
+            adb logcat -c
+            timeout 50 adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 20
+            adb logcat -b crash -d
+            adb shell dumpsys activity activities | grep -i resumed
+            adb shell pidof com.dev.bitchord
+            adb shell uiautomator dump /sdcard/window.xml
+            adb shell cat /sdcard/window.xml | grep -oE 'text="[^"]+"' | head -20
+            adb shell am force-stop com.dev.bitchord
+            timeout 50 adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            sleep 15
+            adb logcat -b crash -d
+            adb shell pidof com.dev.bitchord
+            adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
+            adb shell uiautomator dump /sdcard/window.xml
+            ! adb shell cat /sdcard/window.xml | grep -q 'Bitchord Link 시작 오류' 
