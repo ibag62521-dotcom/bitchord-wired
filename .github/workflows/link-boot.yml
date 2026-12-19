@@ -18,20 +18,21 @@ jobs:
       - name: Boot Android 17
         run: |
             export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-            image="system-images;android-37.0;google_apis;x86_64"
+            image="system-images;android-37.2;google_apis;x86_64"
             sdkmanager "emulator" "$image" >/dev/null
             echo no | avdmanager create avd -n phone -k "$image" --force
-            emulator -avd phone -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot -memory 4096 > /tmp/emulog 2>&1 &
-            timeout 320 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
+            adb start-server
+            emulator -avd phone -no-window -no-audio -gpu swiftshader -no-boot-anim -no-snapshot -memory 4096 > /tmp/emulog 2>&1 &
+            timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
-            adb install Bitchord-Link-arm64-v8a.apk
+            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
             adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
             adb shell wm size 1440x3120
             adb shell wm density 560
             sleep 3
             adb logcat -c
-            adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
+            timeout 50 adb shell am start -W -n com.dev.bitchord/com.music.bitchord.LauncherDefault
             sleep 20
             adb logcat -b crash -d
             adb shell dumpsys activity activities | grep -i resumed
