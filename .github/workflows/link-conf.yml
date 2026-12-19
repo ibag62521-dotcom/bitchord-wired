@@ -86,3 +86,109 @@ jobs:
           mkdir -p app/src/main/assets/wireguard/licenses
           cp wireguard-source/LICENSE wireguard-source/NOTICE app/src/main/assets/wireguard/licenses/
           cp -a wireguard-source/native/wireguard/licenses/. app/src/main/assets/wireguard/licenses/
+      - name: Apply Link integration
+        run: python3 link/link111.py
+      - name: Load the persistent Bitchord Link signing key
+        if: env.PUBLISH_LINK_UPDATE == 'true'
+        env:
+          BITCHORD_LINK_SIGNING: ${{ secrets.BITCHORD_LINK_SIGNING }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BITCHORD_LINK_SIGNING" ]; then
+            echo '::error::Add BITCHORD_LINK_SIGNING before building a Bitchord Link update.'
+            exit 1
+          fi
+          umask 077
+          {
+            IFS= read -r BITCHORD_LINK_KEY_PASSWORD
+            IFS= read -r signing_p12
+          } <<< "$BITCHORD_LINK_SIGNING"
+          [[ "$BITCHORD_LINK_KEY_PASSWORD" =~ ^[a-f0-9]{48}$ ]]
+          [[ -n "$signing_p12" ]]
+          echo "::add-mask::$BITCHORD_LINK_KEY_PASSWORD"
+          echo "::add-mask::$signing_p12"
+          export BITCHORD_LINK_KEY_PASSWORD
+          key_file="$RUNNER_TEMP/bitchord-link.p12"
+          printf '%s' "$signing_p12" | base64 --decode > "$key_file"
+          actual="$(keytool -exportcert -alias bitchord-link -keystore "$key_file" \
+            -storepass:env BITCHORD_LINK_KEY_PASSWORD | sha256sum | cut -d' ' -f1)"
+          if [ "$actual" != "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            echo '::error::The signing certificate does not match the Bitchord Link update key.'
+            exit 1
+          fi
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=bitchord-link\nkeyPassword=%s\n' \
+            "$key_file" "$BITCHORD_LINK_KEY_PASSWORD" "$BITCHORD_LINK_KEY_PASSWORD" > keystore.properties
+          printf 'BITCHORD_LINK_RELEASE_RUN=%s\n' "$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          if [ ! -r "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          fi
+      - name: Build and test
+        run: bash gradlew --no-daemon --build-cache --parallel :app:assembleDevRelease :app:testDevDebugUnitTest
+      - name: Verify signed update
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/dev/release/app-dev-arm64-v8a-release.apk"
+          if [ ! -s "$apk" ]; then
+            echo '::error::The arm64 APK is missing.'
+            exit 1
+          fi
+          aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          test -x "$aapt"
+          signing_tools="$ANDROID_HOME/build-tools/35.0.0"
+          apksigner="$signing_tools/apksigner"
+          apk_verify_jar="$signing_tools/lib/apksigner.jar"
+          test -x "$apksigner"
+          test -r "$apk_verify_jar"
+          badging="$("$aapt" dump badging "$apk")"
+          package_line="$(grep '^package:' <<< "$badging" | head -n 1)"
+          printf '%s\n' "$package_line"
+          expected_code="$((1010000 + GITHUB_RUN_NUMBER))"
+          if [[ "$package_line" != *"name='com.dev.bitchord'"* ||
+                "$package_line" != *"versionCode='$expected_code'"* ]]; then
+            echo "::error::Expected package com.dev.bitchord and version code $expected_code."
+            exit 1
+          fi
+          version="$(sed -n "s/.* versionName='\([0-9.]*\)'.*/\1/p" <<< "$package_line")"
+          if [ -z "$version" ]; then
+            echo '::error::The APK version name is missing or malformed.'
+            exit 1
+          fi
+          if ! grep -Fx "application-label:'Bitchord Link'" <<< "$badging"; then
+            echo '::error::The APK label is not Bitchord Link.'
+            exit 1
+          fi
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/bit-chord-apk-entries.txt"
+          if ! grep -Fxq 'lib/arm64-v8a/libmorphewireguard.so' "$RUNNER_TEMP/bit-chord-apk-entries.txt"; then
+            echo '::error::The arm64 WireGuard engine is missing.'
+            exit 1
+          fi
+          mkdir -p private-download
+          output=private-download/Bitchord-Link-arm64-v8a.apk
+          certificate_digest() {
+            java --class-path "$apk_verify_jar" link/.github/scripts/ApkSignerDigest.java "$1"
+          }
+          if [ "$(certificate_digest "$apk")" = "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            cp "$apk" "$output"
+          else
+            echo 'Signing the packaged APK with the permanent Bitchord Link certificate.'
+            BITCHORD_LINK_KEY_PASSWORD="$(sed -n 's/^storePassword=//p' keystore.properties)"
+            test -n "$BITCHORD_LINK_KEY_PASSWORD"
+            echo "::add-mask::$BITCHORD_LINK_KEY_PASSWORD"
+            export BITCHORD_LINK_KEY_PASSWORD
+            "$apksigner" sign --ks "$RUNNER_TEMP/bitchord-link.p12" --ks-type PKCS12 \
+              --ks-key-alias bitchord-link --ks-pass env:BITCHORD_LINK_KEY_PASSWORD \
+              --key-pass env:BITCHORD_LINK_KEY_PASSWORD --out "$output" "$apk"
+            rm -f "$output.idsig"
+          fi
+          if [ "$(certificate_digest "$output")" != "$BITCHORD_LINK_SIGNER_SHA256" ]; then
+            echo '::error::The APK certificate does not match the permanent update key.'
+            exit 1
+          fi
+          (cd private-download && sha256sum Bitchord-Link-arm64-v8a.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bitchord-Link-1.11.1
+          path: private-download/*
+          if-no-files-found: error
+      - if: always()
+        run: rm -f keystore.properties "$RUNNER_TEMP/bitchord-link.p12"
