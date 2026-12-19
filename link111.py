@@ -16,7 +16,8 @@ for name in ['AppWireGuard','AppProxyRelaunchActivity','WireGuardPerformance','W
 copy(a/'java/app/morphe/extension/shared/wireguard/NativeTunnel.java')
 copy(s/'AppProxyRoute.kt')
 p=d/'proxy/WireGuardPerformance.kt'
-p.write_text(p.read_text().split('internal data class ProxySpeedSample')[0].replace('import com.music.bitchord.data.Http',''))
+edit(p,'Http.configuredRoute.kind != AppProxyKind.WIREGUARD_LOCAL','AppWireGuard.endpoint == null')
+edit(p,'Http.client.newBuilder()', 'Http.transportClient.newBuilder().proxy(AppWireGuard.endpoint!!.toJavaProxy())')
 p=d/'proxy/AppProxyStore.kt'
 edit(p,'previous == null || (','(previous == null && WireGuardProfileStore.hasProfile(context)) || (')
 edit(p,'?: AppProxyKind.WIREGUARD_LOCAL.name','?: AppProxyKind.DIRECT.name')
@@ -56,46 +57,6 @@ edit(d/'BitChordApplication.kt','        super.onCreate()', '''        super.onC
 p=d/'data/settings/AppSettings.kt'
 for arg in ['normalized','proxyConfig']:
  edit(p,f'ProxyRouter.setGlobal({arg})',f'ProxyRouter.setGlobal(com.music.bitchord.proxy.AppWireGuard.endpoint ?: {arg})')
-p=d/'ui/components/ProxyEditorAlert.kt'
-edit(p,'import androidx.compose.foundation.layout.Column','''import com.music.bitchord.proxy.*
-import com.music.bitchord.data.AppProxyRoute
-import androidx.compose.foundation.layout.Column''')
-edit(p,'    val saved = AppSettings.proxyConfig','''    val wg = rememberWireGuardImportUiState()
-    WireGuardImportRestartDialog(wg)
-    val endpoint = AppWireGuard.endpoint
-    val saved = AppSettings.proxyConfig''')
-edit(p,'val canSave = !testing && validation == null','val canSave = !testing && !wg.importing && endpoint == null && validation == null')
-edit(p,'val canTest = canSave && draft.enabled','val canTest = !testing && !wg.importing && (AppWireGuard.isReady || (canSave && draft.enabled))')
-edit(p,'if (!testing) onDismiss()', 'if (!testing && !wg.importing && !wg.restartRequired) onDismiss()')
-edit(p,'            status = status,','''            status = wg.error?.let { ProxyStatus(it, false) } ?: status,''')
-edit(p,'            ProxyToggleRow(','''            AlertAction(
-                label = stringResource(if (wg.importing) R.string.fourpril_conf_importing else R.string.link_import),
-                emphasised = false, enabled = !testing && !wg.importing,
-                onClick = wg.openConf,
-            )
-            AlertRule()
-            if (endpoint != null) {
-                Text(stringResource(if (AppWireGuard.isReady) R.string.link_ready else R.string.link_blocked),
-                    color = MaterialTheme.colorScheme.onSurface)
-            } else {
-            ProxyToggleRow(''')
-edit(p,'        }\n        AlertRule()', '            }\n        }\n        AlertRule()')
-edit(p,'ProxyTester.test(draft.toConfig())','ProxyTester.test(endpoint ?: draft.toConfig())')
-edit(p,'        AlertAction(\n            label = stringResource(R.string.proxy_save)', '''        if (endpoint != null) {
-            AlertAction(label = stringResource(R.string.link_disable), emphasised = false,
-                enabled = !testing && !wg.importing, onClick = {
-                    AppProxyStore.save(context, AppProxyRoute.DIRECT)
-                    wg.confirmRestart()
-                })
-        } else {
-        AlertAction(
-            label = stringResource(R.string.proxy_save)''')
-edit(p,'        AlertRule()\n        AlertAction(\n            label = stringResource(R.string.cancel),\n            emphasised = false,\n            enabled = !testing,','''        }
-        AlertRule()
-        AlertAction(
-            label = stringResource(R.string.cancel),
-            emphasised = false,
-            enabled = !testing && !wg.importing,''')
 p=d/'ui/screens/SettingsSheet.kt'
 edit(p,'!proxyEnabled -> stringResource(R.string.proxy_off)','''com.music.bitchord.proxy.AppWireGuard.isReady -> stringResource(R.string.link_ready)
                         com.music.bitchord.proxy.AppWireGuard.endpoint != null -> stringResource(R.string.link_blocked)
@@ -327,3 +288,414 @@ p.write_text(t[:start]+'''    // Main-thread state. Discard late completions aft
 # A crash recorded by a previous version must not bypass initialization on upgrade.
 edit(d/'LinkStartup.kt','if (!previous.isNullOrBlank()) return true','''if (previous?.startsWith(BuildConfig.VERSION_NAME + " / ") == true) return true
             previous = null''')
+# Keep the upstream per-source editor intact. The global screen has three independent modes.
+p=d/'ui/components/ProxyEditorAlert.kt'
+edit(p,'import androidx.compose.foundation.layout.Arrangement','''import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import com.music.bitchord.proxy.*
+import com.music.bitchord.data.AppProxyKind
+import com.music.bitchord.data.AppProxyRoute
+import androidx.compose.foundation.layout.Arrangement''')
+t=p.read_text()
+i=t.index('    val context = LocalContext.current', t.index('fun GlobalProxyEditorAlert'))
+j=t.index('/**\n * One addon',i)
+p.write_text(t[:i]+'''    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val ko = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language == "ko"
+    fun label(k: String, e: String) = if (ko) k else e
+    val wg = rememberWireGuardImportUiState()
+    val endpoint = AppWireGuard.endpoint
+    val saved = AppSettings.proxyConfig
+    val hasProfile = remember { WireGuardProfileStore.hasProfile(context) }
+    val modes = listOf(label("직접 연결","Direct"), label("수동 설정","Manual"), "WireGuard")
+    val active = when { endpoint != null -> 2; saved.enabled -> 1; else -> 0 }
+    var selected by remember { mutableStateOf(active) }
+    var draft by remember { mutableStateOf(GlobalProxyDraft.from(saved).copy(enabled = true)) }
+    var testing by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<ProxyStatus?>(null) }
+    var tuning by remember { mutableStateOf(WireGuardPerformance.read(context)) }
+    val initial = remember { tuning }
+    var advanced by remember { mutableStateOf(false) }
+    val busy = testing || wg.importing || wg.restartRequired
+    val validation = draft.validationError()
+    val restart = (selected == 2) != (active == 2) ||
+        (selected == 2 && (tuning != initial || !AppWireGuard.isReady))
+    val canApply = !busy && when (selected) {
+        2 -> hasProfile && restart
+        1 -> validation == null
+        else -> active != 0
+    }
+    fun applyRoute() {
+        testing = true
+        scope.launch {
+            try {
+                if (selected == 2) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        if (tuning != initial) tuning.save(context)
+                        AppProxyStore.save(context, AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9))
+                    }
+                } else {
+                    val target = if (selected == 1) draft.toConfig() else saved.copy(enabled = false)
+                    AppSettings.setProxyConfig(target)
+                    if (endpoint != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        AppSettings.flushLinkProxy()
+                        AppProxyStore.save(context, AppProxyRoute.DIRECT)
+                    }
+                }
+                if (restart) wg.confirmRestart() else onDismiss()
+            } catch (_: Exception) {
+                status = ProxyStatus(label("설정을 저장하지 못했습니다.", "Could not save settings."), false)
+            } finally { testing = false }
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp)
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = colors.background) {
+            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 20.dp)) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.proxy), style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+                }
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Surface(shape = shape, color = colors.surfaceVariant.copy(alpha = 0.45f), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(label("현재 연결 방식", "Active route"), color = colors.onSurfaceVariant, fontSize = 13.sp)
+                            Text(if (active == 1) saved.protocol.name else modes[active],
+                                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text(when(active) {
+                                2 -> stringResource(if (AppWireGuard.isReady) R.string.link_ready else R.string.link_blocked)
+                                1 -> saved.host + ":" + saved.port
+                                else -> label("앱 프록시 꺼짐", "App proxy off")
+                            }, color = if (AppWireGuard.isBlocked) colors.error else colors.onSurfaceVariant, fontSize = 14.sp)
+                        }
+                    }
+                    PillSegmentedControl(options = modes, selectedIndex = selected, onSelect = {
+                        if (!busy) { selected = it; status = null }
+                    })
+                    if (selected == 0) {
+                        Text(label("저장된 프록시와 WireGuard 프로필은 유지됩니다.", "Your proxy and WireGuard profile stay saved."))
+                    } else if (selected == 1) {
+                        Column {
+                        ProxyEndpointFields(
+                            protocol = draft.protocol,
+                            onProtocol = { draft = draft.copy(protocol = it); status = null },
+                            host = draft.host,
+                            onHost = { draft = draft.copy(host = it); status = null },
+                            port = draft.port,
+                            onPort = { draft = draft.copy(port = it.filter(Char::isDigit)); status = null },
+                            username = draft.username,
+                            onUsername = { draft = draft.copy(username = it); status = null },
+                            password = draft.password,
+                            onPassword = { draft = draft.copy(password = it); status = null },
+                            enabled = !testing,
+                        )
+                        if (draft.protocol == ProxyProtocol.HTTPS) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(R.string.proxy_https_note),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        validation?.let {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = validationText(it),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                            if (draft.username.isNotBlank()) {
+                                Text(label("일부 인증 프록시는 로그인 브라우저에서 지원되지 않습니다.", "The login browser may not support authenticated proxies."),
+                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            TextButton(enabled = !busy, onClick = {
+                                draft = GlobalProxyDraft(enabled = true)
+                                status = null
+                            }) { Text(stringResource(R.string.proxy_reset)) }
+                        }
+                    } else {
+                        Surface(shape = shape, color = colors.surfaceVariant.copy(alpha = 0.30f), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(label("WireGuard 프로필","WireGuard profile"), fontWeight = FontWeight.Bold)
+                                Text(if (!hasProfile) label("등록된 프로필 없음","No profile saved") else
+                                    context.getSharedPreferences("link_profile_label", 0).getString("name", null)
+                                        ?: label("저장된 프로필","Saved profile"), color = colors.onSurfaceVariant)
+                                OutlinedButton(onClick = wg.openConf, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (wg.importing) stringResource(R.string.fourpril_conf_importing)
+                                        else if (hasProfile) label("다른 .conf 파일 불러오기","Replace .conf file")
+                                        else stringResource(R.string.link_import))
+                                }
+                                Text(label("가져오면 프로필을 저장하고 앱을 다시 시작합니다.", "Import saves the profile and requires an app restart."),
+                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                        }
+                        if (hasProfile) {
+                            TextButton(onClick = { advanced = !advanced }, enabled = !busy) {
+                                Text(if (advanced) label("고급 설정 접기","Hide advanced") else label("고급 설정","Advanced settings"))
+                            }
+                            if (advanced) {
+                                val defaults = label("기본값","Default")
+                                Text("MTU", fontWeight = FontWeight.SemiBold)
+                                val sizes = WireGuardPerformance.MTU_OPTIONS
+                                PillSegmentedControl(options = sizes.map { if (it == 0) defaults else it.toString() },
+                                    selectedIndex = sizes.indexOf(tuning.mtu).coerceAtLeast(0),
+                                    onSelect = { if (!busy) tuning = tuning.copy(mtu = sizes[it]) })
+                                Text("DNS", fontWeight = FontWeight.SemiBold)
+                                PillSegmentedControl(options = listOf(defaults,"Cloudflare","Google"), selectedIndex = tuning.dns.ordinal,
+                                    onSelect = { if (!busy) tuning = tuning.copy(dns = TunnelDns.entries[it]) })
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(label("연결 유지 · 25초", "Keepalive · 25 s"), Modifier.weight(1f))
+                                    Switch(checked = tuning.keepalive, enabled = !busy,
+                                        onCheckedChange = { tuning = tuning.copy(keepalive = it) })
+                                }
+                            }
+                        }
+                    }
+                    if (selected == 1 || (selected == 2 && AppWireGuard.isReady)) {
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = !busy && (selected == 2 || validation == null),
+                            onClick = {
+                                val target = if (selected == 2) endpoint!! else draft.toConfig()
+                                testing = true
+                                status = null
+                                scope.launch {
+                                    try {
+                                        val result = runCatching { ProxyTester.test(target, "https://accounts.google.com/").getOrThrow() }
+                                        val music = result.isSuccess && runCatching { ProxyTester.test(target, "https://music.youtube.com/").getOrThrow() }.isSuccess
+                                        status = ProxyStatus(when {
+                                            music -> label("Google 및 YouTube Music 서버 응답 확인", "Google and YouTube Music responded")
+                                            result.isFailure -> label("Google 서버 연결 실패", "Google connection failed")
+                                            else -> label("YouTube Music 서버 연결 실패", "YouTube Music connection failed")
+                                        }, music)
+                                    } finally { testing = false }
+                                }
+                            }) { Text(stringResource(if (testing) R.string.proxy_testing else R.string.proxy_test)) }
+                        if (selected == 2) {
+                            TextButton(enabled = !busy, onClick = {
+                                testing = true
+                                status = null
+                                scope.launch {
+                                    try {
+                                        val sample = runCatching { measureWireGuardSpeed() }.getOrNull()
+                                        status = if (sample == null) ProxyStatus(label("속도 측정 실패","Speed test failed"), false)
+                                            else ProxyStatus("%.1f Mbps  ·  %d ms".format(sample.megabitsPerSecond, sample.responseMs), true)
+                                    } finally { testing = false }
+                                }
+                            }) { Text(label("속도 측정 · 2 MB", "Speed test · 2 MB")) }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                (if (selected == 2) wg.error?.let { ProxyStatus(it,false) } else null).let { err ->
+                    (err ?: status)?.let { Text(it.message, color = if (it.good) colors.primary else colors.error, modifier = Modifier.padding(vertical = 6.dp)) }
+                }
+                Button(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 52.dp),
+                    enabled = canApply, onClick = { applyRoute() }) {
+                    Text(when {
+                        selected == 2 && !hasProfile -> label("프로필을 먼저 불러오세요", "Import a profile first")
+                        restart -> label("적용 후 앱 다시 시작", "Apply and restart")
+                        selected == 2 || (selected == 0 && active == 0) -> label("사용 중","Active")
+                        else -> stringResource(R.string.proxy_save)
+                    }, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+    WireGuardImportRestartDialog(wg)
+}
+
+'''+t[j:])
+edit(d/'proxy/WireGuardImportFlow.kt','        WireGuardPerformance.reset(context)','''        context.getSharedPreferences("link_profile_label", Context.MODE_PRIVATE).edit()
+            .putString("name", displayName.filterNot { it.isISOControl() }.take(100)).apply()
+        WireGuardPerformance.reset(context)''')
+edit(d/'auth/AuthStore.kt','    fun hasSettingSecret(','''    internal fun flushLinkSecrets() { check(prefs.edit().commit()) }
+
+    fun hasSettingSecret(''')
+edit(d/'data/settings/AppSettings.kt','    fun setProxyConfig(','''    internal fun flushLinkProxy() {
+        authStore.flushLinkSecrets()
+        check(prefs.edit().commit())
+    }
+
+    fun setProxyConfig(''')
+
+(d/'proxy/LoginRoute.kt').write_text('''package com.music.bitchord.proxy
+
+import android.content.Context
+import androidx.core.content.ContextCompat
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import com.music.bitchord.data.AppProxyKind
+import com.music.bitchord.data.proxy.ProxyConfig
+import com.music.bitchord.data.proxy.ProxyProtocol
+import com.music.bitchord.data.settings.AppSettings
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+
+internal object LoginRoute {
+    fun current(): ProxyConfig = AppWireGuard.endpoint ?: AppSettings.proxyConfig.normalized()
+
+    fun rule(route: ProxyConfig): String? {
+        if (!route.isUsable) return null
+        val scheme = if (route.protocol == ProxyProtocol.SOCKS5) "socks" else "http"
+        val host = if (":" in route.host) "[${route.host}]" else route.host
+        return "$scheme://$host:${route.port}"
+    }
+
+    fun trustedPage(raw: String?): Boolean {
+        val uri = runCatching { java.net.URI(raw ?: return false) }.getOrNull() ?: return false
+        return uri.scheme == "https" && uri.userInfo == null && uri.port in listOf(-1,443) &&
+            uri.host in setOf("music.youtube.com", "www.youtube.com", "m.youtube.com", "youtube.com")
+    }
+
+    // Chromium does not inherit OkHttp routes. Await the provider before creating the view.
+    suspend fun prepare(context: Context, route: ProxyConfig): Boolean {
+        return try {
+            val tunnel = AppProxyStore.read(context).kind == AppProxyKind.WIREGUARD_LOCAL
+            if (tunnel != (AppWireGuard.endpoint != null) || AppWireGuard.isBlocked) return false
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return !route.enabled
+            val proxy = rule(route)
+            if (route.enabled && proxy == null) return false
+            val executor = ContextCompat.getMainExecutor(context)
+            val controller = ProxyController.getInstance()
+            withTimeoutOrNull(8000L) {
+                suspendCancellableCoroutine<Boolean> { pending ->
+                    val done = Runnable { if (pending.isActive) pending.resume(true) }
+                    if (proxy == null) controller.clearProxyOverride(executor, done)
+                    else controller.setProxyOverride(
+                        androidx.webkit.ProxyConfig.Builder().addProxyRule(proxy).removeImplicitRules().build(),
+                        executor, done
+                    )
+                }
+            } == true && route == current()
+        } catch (_: Exception) { false } catch (_: LinkageError) { false }
+    }
+}
+''')
+
+p=d/'auth/YtMusicLoginScreen.kt'
+edit(p,'import android.webkit.CookieManager','''import android.webkit.CookieManager
+import com.music.bitchord.proxy.LoginRoute
+import com.music.bitchord.proxy.AppWireGuard
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.material3.Button''')
+edit(p,'    AndroidView(','''    val context = androidx.compose.ui.platform.LocalContext.current
+    val ko = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language == "ko"
+    val route = remember { LoginRoute.current() }
+    var attempt by remember { mutableStateOf(0) }
+    var ready by remember { mutableStateOf<Boolean?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(attempt) {
+        currentOnPageReady(false)
+        ready = LoginRoute.prepare(context, route)
+    }
+    if (ready != true || failed) {
+        androidx.compose.foundation.layout.Column(modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+            if (ready == null && !failed) androidx.compose.material3.CircularProgressIndicator()
+            else {
+                Text(if (ko) "로그인 페이지에 연결할 수 없습니다. 네트워크와 프록시 인증 설정을 확인하세요."
+                     else "Login page unavailable. Check your network and proxy authentication.")
+                Button(onClick = { failed = false; ready = null; attempt++ }) {
+                    Text(if (ko) "다시 시도" else "Retry")
+                }
+            }
+        }
+        return
+    }
+    DisposableEffect(attempt) {
+        onDispose {
+            webView?.let { w -> w.stopLoading(); w.webViewClient = WebViewClient(); w.destroy() }
+            webView = null
+            if (route.enabled) runCatching {
+                androidx.webkit.ProxyController.getInstance().clearProxyOverride(
+                    androidx.core.content.ContextCompat.getMainExecutor(context), Runnable {})
+            }
+        }
+    }
+    AndroidView(''')
+edit(p,'                    override fun onPageFinished', '''                    private var authAttempts = 0
+                    override fun onReceivedHttpAuthRequest(
+                        view: WebView, handler: android.webkit.HttpAuthHandler, host: String, realm: String?
+                    ) {
+                        val pair = AppWireGuard.credentialForWebView(host, realm)
+                        if (pair != null && authAttempts++ < 6) handler.proceed(pair.first, pair.second)
+                        else { handler.cancel(); failed = true; currentOnPageReady(false) }
+                    }
+                    override fun onReceivedError(view: WebView, request: android.webkit.WebResourceRequest,
+                        error: android.webkit.WebResourceError) {
+                        if (request.isForMainFrame) {
+                            failed = true
+                            currentOnPageReady(false)
+                        }
+                    }
+                    override fun onPageStarted(view: WebView, url: String?, icon: android.graphics.Bitmap?) {
+                        currentOnPageReady(false)
+                    }
+                    override fun onPageFinished''')
+edit(p,'                        currentOnPageReady(url?.startsWith(MUSIC_ORIGIN) == true)','''                        if (view == null || !LoginRoute.trustedPage(url) || view.url != url) {
+                            currentOnPageReady(false)
+                            return
+                        }
+                        fun checkPage(remaining: Int) {
+                            if (view !== webView || view.url != url || failed) return
+                            view.evaluateJavascript(YTCFG_PROBE) { raw ->
+                                if (view === webView && view.url == url && !failed) {
+                                    val signed = raw.parseConfig()?.string("loggedIn") == "true" &&
+                                        AuthStore.hasApiSid(CookieManager.getInstance().getCookie(MUSIC_ORIGIN).orEmpty())
+                                    currentOnPageReady(signed)
+                                    if (!signed && remaining > 0) view.postDelayed({ checkPage(remaining - 1) }, 600L)
+                                }
+                            }
+                        }
+                        checkPage(8)''')
+edit(p,'    val cookies = CookieManager.getInstance().getCookie(MUSIC_ORIGIN)','''    val origin = view.url
+    if (!LoginRoute.trustedPage(origin)) { onUnavailable(); return }
+    val cookies = CookieManager.getInstance().getCookie(MUSIC_ORIGIN)''')
+edit(p,'if (config == null || !loggedIn)', 'if (view.url != origin || config == null || !loggedIn)')
+
+p=P('app/src/test/java/com/music/bitchord/proxy/LoginRouteTest.kt')
+p.parent.mkdir(exist_ok=True,parents=True)
+p.write_text('''package com.music.bitchord.proxy
+
+import com.music.bitchord.data.proxy.ProxyConfig
+import com.music.bitchord.data.proxy.ProxyProtocol
+import org.junit.Assert.*
+import org.junit.Test
+
+class LoginRouteTest {
+    private val local = ProxyConfig(enabled=true, host="127.0.0.1", port=34567, username="sample", password="fixture")
+    @Test fun tunnelDoesNotEmbedSecrets() {
+        assertEquals("http://127.0.0.1:34567", LoginRoute.rule(local))
+    }
+    @Test fun invalidOrDisabledHasNoRule() {
+        assertNull(LoginRoute.rule(local.copy(port=0)))
+        assertNull(LoginRoute.rule(local.copy(enabled=false)))
+    }
+    @Test fun manualSocketProxy() {
+        assertEquals("socks://example.org:34567", LoginRoute.rule(local.copy(host="example.org",protocol=ProxyProtocol.SOCKS5)))
+    }
+    @Test fun requiresExactYoutubeOrigin() {
+        assertTrue(LoginRoute.trustedPage("https://music.youtube.com/"))
+        assertTrue(LoginRoute.trustedPage("https://m.youtube.com/musicpremium"))
+        for (url in listOf(null,"https://accounts.google.com/","http://music.youtube.com/",
+            "https://music.youtube.com.example.org/","https://music.youtube.com@invalid.org/",
+            "https://www.youtube.com:8080/")) assertFalse(LoginRoute.trustedPage(url))
+    }
+}
+''')
