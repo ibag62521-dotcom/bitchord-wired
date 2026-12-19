@@ -127,3 +127,5 @@ edit(p,'        InnerTubeXResolver.onProbed(found.profileId, playable = verdict 
             if (verdict == Probe.REFUSED) routeMemory.rejectProfile(videoId, found.profileId)
         }
         InnerTubeXResolver.onProbed(found.profileId, playable = verdict == Probe.OK)''')
+# Keep the Link launcher identity across every locale and icon alias.
+edit(a/'AndroidManifest.xml','android:label="@string/app_name"','android:label="Bitchord Link"',-1)
