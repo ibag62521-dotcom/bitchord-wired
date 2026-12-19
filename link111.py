@@ -129,3 +129,4 @@ edit(p,'        InnerTubeXResolver.onProbed(found.profileId, playable = verdict 
         InnerTubeXResolver.onProbed(found.profileId, playable = verdict == Probe.OK)''')
 # Keep the Link launcher identity across every locale and icon alias.
 edit(a/'AndroidManifest.xml','android:label="@string/app_name"','android:label="Bitchord Link"',-1)
+edit(P('app/src/dev/AndroidManifest.xml'),'BitChord Dev','Bitchord Link')
