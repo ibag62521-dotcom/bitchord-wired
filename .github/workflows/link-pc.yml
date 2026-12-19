@@ -1,0 +1,57 @@
+name: BitChord Link for Windows
+on:
+  push:
+    branches: [build/link-windows-111]
+    paths: ['.github/workflows/link-pc.yml','windows-link/**']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: link
+      - uses: actions/checkout@v4
+        with:
+          repository: TeamBitChord/BitChord-PC
+          ref: d752d3f5bfef76a476291ada957e6168519cdcdf
+          persist-credentials: false
+          path: pc
+      - uses: actions/checkout@v4
+        with:
+          repository: seo-rii/morphe-patches
+          ref: d03b7439f517eeed13d12edc1f922ee0e640cd13
+          persist-credentials: false
+          path: wg
+          sparse-checkout: native/wireguard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Check Windows build inputs
+        run: |
+          ls wg/native/wireguard
+          cd pc
+          git grep -nE 'fetch\(|net\.request|session\.|https?\.get\(' -- desktop/src | head -120
+          git ls-files | grep -iE 'settings.*tsx|proxy|player.*tsx' | head -90
+          cd ..
+          curl -fsSL https://api.github.com/repos/TeamBitChord/BitChord-PC/releases/latest -o rel.json && node -e "let r=require('./rel.json'); console.log(r.tag_name,r.assets.map(a=>[a.name,a.size,a.digest]))" || true
+          mkdir inspect
+          cp -r wg/native/wireguard inspect/
+          cp -r pc/desktop/src inspect/desktop
+          cp -r pc/app/src inspect/app
+          cp -r pc/extension/lib inspect/extension
+          cd wg/native/wireguard
+          go test ./... || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inspection
+          path: inspect/
