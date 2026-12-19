@@ -192,3 +192,27 @@ jobs:
           if-no-files-found: error
       - if: always()
         run: rm -f keystore.properties "$RUNNER_TEMP/bitchord-link.p12"
+      - name: Test shared proxy and adaptive playback
+        run: bash gradlew --no-daemon :shared:jvmTest --tests '*PlaybackRouteMemoryTest' --tests '*ProxyRouterTest' --tests '*ProxyConfigTest'
+      - name: Report Android and shared test totals
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for module in ['app','shared']:
+              results=[ET.parse(p).getroot() for p in glob.glob(module+'/build/test-results/*/TEST-*.xml')]
+              print(module,{k:sum(int(r.get(k,0)) for r in results) for k in ('tests','failures','errors','skipped')})
+          PY
+  wireguard-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: seo-rii/morphe-patches
+          ref: d03b7439f517eeed13d12edc1f922ee0e640cd13
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - run: cd native/wireguard && go test -v -count=1 .
