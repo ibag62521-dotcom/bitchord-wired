@@ -36,22 +36,40 @@ jobs:
         with:
           go-version: '1.26.10'
           cache: false
-      - name: Check Windows build inputs
+      - name: Build private loopback transport
         run: |
-          ls wg/native/wireguard
-          cd pc
-          git grep -nE 'fetch\(|net\.request|session\.|https?\.get\(' -- desktop/src | head -120
-          git ls-files | grep -iE 'settings.*tsx|proxy|player.*tsx' | head -90
-          cd ..
-          curl -fsSL https://api.github.com/repos/TeamBitChord/BitChord-PC/releases/latest -o rel.json && node -e "let r=require('./rel.json'); console.log(r.tag_name,r.assets.map(a=>[a.name,a.size,a.digest]))" || true
-          mkdir inspect
-          cp -r wg/native/wireguard inspect/
-          cp -r pc/desktop/src inspect/desktop
-          cp -r pc/app/src inspect/app
-          cp -r pc/extension/lib inspect/extension
+          mkdir -p payload
           cd wg/native/wireguard
-          go test ./... || true
-      - uses: actions/upload-artifact@v4
-        with:
-          name: inspection
-          path: inspect/
+          mkdir -p cmd/link
+          cat >cmd/link/main.go <<'EOF'
+          package main
+          import("os"; "bufio"; "encoding/json"; "fmt"; wg "app.morphe/wireguard")
+          func main(){
+            r:=bufio.NewReader(os.Stdin)
+            b,err:=r.ReadBytes('\n')
+            var v struct {Config,User,Password string}
+            if err!=nil || json.Unmarshal(b,&v)!=nil{return}
+            if err:=wg.Validate(v.Config);err!=nil{fmt.Println(err);return}
+            e,err:=wg.Start(v.Config,v.User,v.Password,0)
+            if err!=nil{return}
+            defer e.Close()
+            fmt.Println(e.Port())
+            r.ReadByte()
+          }
+          EOF
+          export CGO_ENABLED=0
+          go build -trimpath -o ../../../payload/LinkTunnel.exe ./cmd/link
+          go test -count=1 .
+          cp -r licenses ../../../payload/
+      - name: Verify official PC package
+        run: |
+          curl -fLsS https://github.com/TeamBitChord/BitChord-PC/releases/download/v1.11/BitChord-1.11.0-win-x64.exe -o stock.exe
+          echo '5e3a41f7ffdefcb62da48e0742d4b8f152c9870d616cde9c8d1e030874c52eb5  stock.exe' | sha256sum -c
+          7z x stock.exe -ostock >/dev/null
+          7z x 'stock/$PLUGINSDIR/app-64.7z' -oapp >/dev/null
+          npm install --no-audit --no-fund @electron/asar@4
+          npx asar extract app/resources/app.asar src
+          ls app app/resources src src/out
+          cat src/package.json | head -45
+          which makensis || ls '/c/Program Files (x86)/NSIS' || true
+          grep -oE '.{0,30}whenReady.{0,70}' src/out/main.cjs | head
