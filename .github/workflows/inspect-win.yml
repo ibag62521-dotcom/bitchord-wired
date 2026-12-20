@@ -23,4 +23,12 @@ jobs:
           7z x 'stock/$PLUGINSDIR/app-64.7z' -oapp >/dev/null
           npm install --no-audit --no-fund @electron/asar@4
           npx asar extract app/resources/app.asar src
-          node -e "let s=require('fs').readFileSync('src/out/main.cjs','utf8'); for(let k of ['function appRoot(', 'function ensureAppFolders(', 'function readStore(', 'class FileStorage','var FileStorage =','function restoreSession(','.whenReady().then(async','function serveBridge(','function installHeaderRules(']) {let i=s.indexOf(k);console.log(k,i,i<0?'':s.slice(i,i+680))}"
+          cd src/renderer
+          ls
+          ls assets|grep -Ei '(ettings|index|outer|header|\.css)' |head -60
+          node -e "let f=require('fs');for(let n of f.readdirSync('assets').filter(n=>n.endsWith('.js'))){let s=f.readFileSync('assets/'+n,'utf8');for(let k of ['/settings/desktop','Search settings','System tray','/settings/appearance']){let i=s.indexOf(k);if(i>=0)console.log(n,k,s.slice(Math.max(0,i-220),i+350))}}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renderer
+          path: src/renderer/
+          retention-days: 1
