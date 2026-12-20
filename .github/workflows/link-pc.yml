@@ -57,6 +57,29 @@ jobs:
             r.ReadByte()
           }
           EOF
+          cat >cmd/link/folders.go <<'EOF'
+          package main
+
+          import (
+           "encoding/json"
+           "os"
+           "path/filepath"
+           "golang.org/x/sys/windows"
+          )
+
+          // Resolve redirected Windows folders outside Electron. No user data goes to stdout.
+          func init() {
+           if len(os.Args)!=2 || os.Args[1]!="--folders" {return}
+           music,err:=windows.KnownFolderPath(windows.FOLDERID_Music,0)
+           if err!=nil || !filepath.IsAbs(music){os.Exit(2)}
+           root:=filepath.Join(music,"BitChord")
+           for _,sub:=range []string{"cache","config","thumbnails","songs","lyrics"}{
+            if os.MkdirAll(filepath.Join(root,sub),0700)!=nil{os.Exit(3)}
+           }
+           if json.NewEncoder(os.Stdout).Encode(root)!=nil{os.Exit(4)}
+           os.Exit(0)
+          }
+          EOF
           export CGO_ENABLED=0
           go build -trimpath -o ../../../payload/LinkTunnel.exe ./cmd/link
           go test -count=1 .
@@ -403,6 +426,78 @@ jobs:
           module.exports={start,prepare,watch,record,fail,limit,secondary,ok:()=>!failed}
           END_SOURCE
 
+          cat >'src/out/services.cjs' <<'END_SOURCE'
+          const {app}=require('electron')
+          const {execFile}=require('node:child_process')
+          const path=require('node:path')
+          const fs=require('node:fs/promises')
+          const boot=require('./startup.cjs')
+          const home=app.getPath('userData')
+          const cache=new Map(),protectedFiles=new Set()
+          let root
+          function bounded(work,ms){
+           let timer
+           return Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('deadline')),ms)})]).finally(()=>clearTimeout(timer))
+          }
+          function resolveMusic(){
+           return new Promise((resolve,reject)=>{
+            let child,done=false
+            const timer=setTimeout(()=>{done=true;child?.kill();reject(Error('deadline'))},3000)
+            child=execFile(path.join(process.resourcesPath,'LinkTunnel.exe'),['--folders'],{windowsHide:true,maxBuffer:16384},(err,out)=>{
+             if(done)return
+             clearTimeout(timer)
+             try{
+              if(err)throw err
+              const p=JSON.parse(out)
+              if(!path.isAbsolute(p)||path.basename(p)!=='BitChord')throw Error('path')
+              resolve(p)
+             }catch(e){reject(e)}
+            })
+           })
+          }
+          function checkObject(data){
+           if(!data||typeof data!=='object'||Array.isArray(data))throw Error('invalid')
+           return data
+          }
+          async function readConfig(file,tag){
+           const key=path.resolve(file)
+           try{
+            const raw=await bounded(fs.readFile(key,'utf8'),1800)
+            cache.set(key,checkObject(JSON.parse(raw)))
+           }catch(e){
+            cache.set(key,{})
+            if(e.code!=='ENOENT'){protectedFiles.add(key);boot.record(tag+'-read-protected')}
+           }
+          }
+          function json(file){
+           const key=path.resolve(file)
+           if(!cache.has(key))throw Error('unavailable settings')
+           return cache.get(key)
+          }
+          function writable(file){return !protectedFiles.has(path.resolve(file))}
+          function localRoot(){if(!root)throw Error('folder unavailable');return root}
+          async function prepare(){
+           boot.limit('music-folders',9000)
+           try{
+            root=await resolveMusic()
+            boot.record('music-ready')
+           }catch{
+            boot.record('music-local-fallback')
+            root=path.join(home,'LocalMusic','BitChord')
+            await bounded(Promise.all(['config','cache','songs','lyrics','thumbnails'].map(k=>fs.mkdir(path.join(root,k),{recursive:true}))),2500)
+           }
+           boot.limit('read-settings',5000)
+           await Promise.all(['addons','extension','desktop'].map(k=>readConfig(path.join(home,'bitchord-'+k+'.json'),k)))
+           await readConfig(path.join(root,'config','settings.json'),'preferences')
+           boot.record('settings-ready')
+          }
+          async function step(name,fn,optional=false){
+           boot.limit(name,6000)
+           try{await bounded(Promise.resolve().then(fn),4000);boot.record(name+'-ok')}
+           catch(e){boot.record(name+'-failed');if(!optional)throw e}
+          }
+          module.exports={prepare,step,json,writable,localRoot}
+          END_SOURCE
           cat >'patch.cjs' <<'END_SOURCE'
           const fs=require('fs')
           const p='src/out/main.cjs'
@@ -427,6 +522,41 @@ jobs:
           patched=patched.slice(0,end)+'\n} catch { __linkBoot.fail(); }'+patched.slice(end)
           const init='\ntry {\n__linkBoot.limit("window-start",8000);\n'+constructor+';\nawait __linkBoot.prepare('+main+');\n'
           patched=patched.replace(k,()=>k+init).replace('await serveDesktopSettings();','__linkBoot.limit("desktop-settings",10000); await serveDesktopSettings(); __linkBoot.limit("services",10000);')
+          function edit(pattern,replacement){
+           const prev=patched
+           patched=patched.replace(pattern,()=>replacement)
+           if(prev===patched)throw Error('no match: '+pattern)
+          }
+          edit(/function appRoot\(\) \{[\s\S]*?\n\}/,'function appRoot(){return __services.localRoot()}')
+          edit(/function ensureAppFolders\(\) \{[\s\S]*?\n\}/,'function ensureAppFolders(){return appRoot()}')
+          edit('JSON.parse((0, import_node_fs.readFileSync)(file, "utf8"))','__services.json(file)')
+          edit('JSON.parse((0, import_node_fs2.readFileSync)(storeFile(), "utf8"))','__services.json(storeFile())')
+          edit('JSON.parse((0, import_node_fs4.readFileSync)(configFile(), "utf8"))','__services.json(configFile())')
+          edit('function writeStore(change) {','function writeStore(change) {if(!__services.writable(storeFile()))throw Error("addon storage unavailable");')
+          const fileStorage=patched.indexOf('var FileStorage = class')
+          const flush=patched.indexOf('flush() {',fileStorage)
+          if(fileStorage<0||flush<0||flush-fileStorage>6000)throw Error('storage flush')
+          patched=patched.slice(0,flush)+patched.slice(flush).replace('flush() {','flush() {if(!__services.writable(this.file))return;')
+          edit('function configFlush() {','function configFlush() {if(!__services.writable(configFile()))return;')
+          edit('  ensureAppFolders();','  await __services.prepare();')
+          for(const [label,action,optional] of [
+           ['renderer-protocol','serveRenderer()',false],
+           ['addon-media','serveAddonMedia(PAGE_ORIGIN)',true],
+           ['download-covers','serveDownloadedCovers()',true],
+           ['audio-protocol','import_electron13.protocol.handle(LOCAL_SCHEME, (request) => handleLocalAudioRequest(request))',true],
+           ['thumbnail-protocol','import_electron13.protocol.handle(THUMB_SCHEME, (request) => handleLocalThumbRequest(request))',true],
+           ['request-rules','installHeaderRules()',false],
+           ['app-bridge','serveBridge()',false],
+           ['desktop','serveDesktopSettings()',false],
+           ['connect','serveConnect(() => mainWindow, fromPage)',true],
+           ['updates','serveUpdates(() => mainWindow, fromPage)',true]
+          ]){
+           edit((label==='desktop'?'await ':'')+action+';', 'await __services.step("'+label+'",()=>'+action+', '+optional+');')
+          }
+          edit('  restoreSession();','  __linkBoot.record("addon-restore"); try{restoreSession()}catch{__linkBoot.record("addon-restore-failed")}')
+          edit('  const onCookie = createCookieWatcher(broadcast);','  __linkBoot.record("cookies");const onCookie = createCookieWatcher(broadcast);')
+          edit('  extensionStorage().onChanged(','  __linkBoot.record("extension-storage");extensionStorage().onChanged(')
+          patched='const __services=require("./services.cjs");\n'+patched
           fs.writeFileSync(p,"const __linkBoot=require('./startup.cjs');require('./link.cjs');__linkBoot.start();\n"+patched)
 
           const pkg=require('./src/package.json')
@@ -447,6 +577,7 @@ jobs:
           mv app/BitChord.exe 'app/BitChord Link.exe'
           cp -r payload/* app/resources/
           cp -r wg/native/wireguard app/resources/tunnel-source
+          grep -E 'function (configFlush|flushConfig)|flush\(\) \{|new FileStorage|bitchord-.*\.json|readFileSync.*utf8' src/out/main.cjs | cut -c1-125 | head -40
           node patch.cjs
           node --check src/out/main.cjs
           npx asar pack src app/resources/app.asar --unpack '*.node'
@@ -476,7 +607,32 @@ jobs:
           if ($events -match 'monitor-error|timeout-or-error') {throw 'boot failure'}
           if (($events -join ' ') -notmatch 'visible .*network .*loaded') {throw 'unexpected order'}
           if (!(Select-String -Path $log -Pattern ' loaded$')) {throw 'renderer did not load'}
+          if (!($events -match 'music-ready') -or ($events -match '-failed$')) {throw 'service regression'}
           taskkill /T /F /PID $p.Id
+      - name: Test blocked folders and optional service failure
+        shell: pwsh
+        run: |
+          Copy-Item src/out/services.cjs services.bak
+          $src=Get-Content services.bak -Raw
+          $src=$src.Replace('child=execFile(', 'return; child=execFile(').Replace('try{await bounded(Promise.resolve().then(fn),4000)', 'try{if(name==="download-covers")throw Error("test");await bounded(Promise.resolve().then(fn),4000)')
+          $src | Set-Content src/out/services.cjs -Encoding utf8
+          npx asar pack src app/resources/app.asar --unpack '*.node'
+          $dir="$pwd\blocked"
+          New-Item -Path $dir -ItemType Directory | Out-Null
+          Set-Content "$dir\bitchord-extension.json" -Value '{broken'
+          $p=Start-Process 'app/BitChord Link.exe' -ArgumentList ('--user-data-dir="'+$dir+'"') -PassThru
+          Start-Sleep 14
+          $log="$dir\link-startup.log"
+          Get-Content $log
+          foreach($name in 'music-local-fallback','download-covers-failed','app-bridge-ok','extension-read-protected','loaded'){
+            if(!(Select-String -Path $log -Pattern " $name$")){throw "missing $name"}
+          }
+          $p.Refresh()
+          if(!$p.MainWindowHandle -or !$p.Responding){throw 'window unavailable'}
+          if(!(Test-Path "$dir\LocalMusic\BitChord\songs")){throw 'no fallback'}
+          if((Get-Content "$dir\bitchord-extension.json") -ne '{broken'){throw 'overwrote settings'}
+          taskkill /T /F /PID $p.Id
+          Copy-Item services.bak src/out/services.cjs -Force
       - name: Verify startup under stalled network and main thread
         shell: pwsh
         run: |
