@@ -1,0 +1,56 @@
+name: Check installed Link
+on:
+  push:
+    branches: [build/link-windows-111]
+    paths: ['.github/workflows/link-check.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  launch:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50526763377
+          name: LinkSetup
+      - shell: pwsh
+        run: |
+          $setup=(Get-Item BitChord-Link*.exe).FullName
+          if((Get-FileHash $setup).Hash -ne 'd4053cb8e3b6cb702822eb33e91a1c948cc40ca2aa06a107e257cba576333f32'){throw 'hash'}
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $short=(Join-Path ([Environment]::GetFolderPath('Desktop')) 'BitChord Link.lnk')
+          $target=(New-Object -ComObject WScript.Shell).CreateShortcut($short)
+          $target | Select-Object TargetPath,WorkingDirectory,WindowStyle | Format-List
+          $env:ELECTRON_ENABLE_LOGGING='1'
+          $env:ELECTRON_LOG_FILE="$pwd\link.log"
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          function Inspect-Launch($name){
+            Start-Sleep 10
+            $ps=Get-Process -Name 'BitChord Link' -ErrorAction SilentlyContinue
+            $ps | Select-Object Id,MainWindowTitle,Responding,MainWindowHandle | Format-Table
+            $screen=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $img=New-Object Drawing.Bitmap($screen.Width,$screen.Height)
+            $gf=[Drawing.Graphics]::FromImage($img)
+            $gf.CopyFromScreen(0,0,0,0,$screen.Size)
+            $img.Save("$pwd\$name.png")
+            $gf.Dispose()
+            $img.Dispose()
+          }
+          Start-Process $short
+          Inspect-Launch first
+          Start-Process $short
+          Inspect-Launch again
+          Get-Process -Name 'BitChord Link' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Start-Process $target.TargetPath -ArgumentList ('--user-data-dir="'+$env:TEMP+'\사용자 테스트"')
+          Inspect-Launch korean
+          if(Test-Path link.log){ Get-Content link.log -Tail 15 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launch
+          path: '*.png'
+          retention-days: 1
