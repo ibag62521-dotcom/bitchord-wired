@@ -299,12 +299,63 @@ jobs:
           }).catch(e=>{console.error(e);app.exit(1)})
           setTimeout(()=>app.exit(2),40000)
           END_SOURCE
+          cat >'src/out/startup.cjs' <<'END_SOURCE'
+          const {app,dialog,screen}=require('electron')
+          const fs=require('node:fs'),path=require('node:path')
+          let stage='starting',timer,shown=false,alerted=false,quitting=false
+          function record(name){
+            stage=name
+            try {
+              const file=path.join(app.getPath('userData'),'link-startup.log')
+              fs.appendFileSync(file,new Date().toISOString()+' '+name+'\n',{flag:fs.existsSync(file)&&fs.statSync(file).size>65536?'w':'a'})
+            } catch {}
+          }
+          function report(){
+            if(alerted||quitting||shown)return
+            alerted=true
+            dialog.showErrorBox('BitChord Link','시작이 지연되고 있습니다. 단계: '+stage+'\n진단 기록: '+path.join(app.getPath('userData'),'link-startup.log'))
+          }
+          function start(){
+            record('network')
+            timer=setTimeout(report,25000)
+            app.once('before-quit',()=>{quitting=true;clearTimeout(timer)})
+          }
+          function reveal(w){
+            if(!w||w.isDestroyed()||quitting)return
+            if(w.isMinimized())w.restore()
+            const b=w.getBounds()
+            if(!screen.getAllDisplays().some(({workArea:a})=>Math.min(a.x+a.width,b.x+b.width)-Math.max(a.x,b.x)>60&&Math.min(a.y+a.height,b.y+b.height)-Math.max(a.y,b.y)>50))w.center()
+            w.show()
+            w.focus()
+          }
+          function watch(w){
+            record('window-created')
+            let retired=false
+            const fallback=setTimeout(()=>{
+              if(!retired&&!w.isDestroyed()&&!w.isVisible()){record('show-fallback');reveal(w)}
+            },5000)
+            const stop=()=>{retired=true;clearTimeout(fallback)}
+            w.once('show',()=>{stop();shown=true;clearTimeout(timer);record('visible')})
+            w.once('close',stop)
+            w.once('closed',stop)
+            w.webContents.on('did-finish-load',()=>{record('loaded');if(!retired&&!w.isVisible())reveal(w)})
+            w.webContents.on('did-fail-load',(_,code,desc,url,main)=>{if(main&&code!==-3)record('load-failed '+code)})
+            w.webContents.on('render-process-gone',(_,details)=>record('renderer '+details.reason))
+          }
+          module.exports={start,record,reveal,watch}
+          END_SOURCE
           cat >'patch.cjs' <<'END_SOURCE'
           const fs=require('fs')
           const p='src/out/main.cjs'
           const s=fs.readFileSync(p,'utf8'),k='.whenReady().then(async () => {'
           if(s.split(k).length!==2)throw Error('entry')
-          fs.writeFileSync(p,"require('./link.cjs');\n"+s.replace(k,k+"\nawait require('./link.cjs').init();"))
+          const ready=/([a-zA-Z_$][\w$]*)\.once\(["']ready-to-show["'],/g
+          const matched=[...s.matchAll(ready)].filter(m=>m[1].startsWith('mainWindow'))
+          if(matched.length!==1)throw Error('unexpected main window layout')
+          const m=matched[0]
+          const init="\nrequire('./startup.cjs').start();\nawait require('./link.cjs').init();\nrequire('./startup.cjs').record('app-services');"
+          const patched=s.slice(0,m.index)+"require('./startup.cjs').watch("+m[1]+");\n"+s.slice(m.index)
+          fs.writeFileSync(p,"require('./link.cjs');\n"+patched.replace(k,k+init))
           const pkg=require('./src/package.json')
           pkg.name='bitchord-link'
           pkg.productName='BitChord Link'
@@ -338,7 +389,16 @@ jobs:
           $p=Start-Process $path -PassThru
           Start-Sleep 12
           Get-Process | Where-Object {$_.ProcessName -like '*BitChord*'} | Select-Object Id,MainWindowTitle
-          if ($p.HasExited) { throw 'launch' }
+          $p.Refresh()
+          if ($p.HasExited -or !$p.MainWindowHandle) { throw 'launch' }
+          Start-Process $path
+          Start-Sleep 4
+          $p.Refresh()
+          if ($p.MainWindowTitle -ne 'BitChord') { throw 'main not foreground' }
+          $log=Get-ChildItem "$env:APPDATA/*/link-startup.log" | Select-Object -First 1
+          if (!$log) {throw 'startup log missing'}
+          Get-Content $log
+          if (!(Select-String -Path $log -Pattern ' loaded$')) {throw 'renderer did not load'}
           taskkill /T /F /PID $p.Id
       - name: Verify routes in Electron
         run: |
@@ -354,3 +414,4 @@ jobs:
           path: BitChord-Link*.exe
           compression-level: 0
           retention-days: 3
+
