@@ -106,7 +106,7 @@ jobs:
            function bad(msg){clearTimeout(timer);child.kill();reject(Error(msg||'터널 시작 실패'))}
            child.on('error',()=>bad())
            child.stdin.on('error',()=>bad())
-           child.on('exit',()=>{clearTimeout(timer);reject(Error('터널 종료'));if(proc===child){warning='터널이 종료됐습니다. 다시 적용하세요.';proc=null;auth=null;win?.webContents.send('warn',warning)}})
+           child.on('exit',()=>{clearTimeout(timer);reject(Error('터널 종료'));if(proc===child){warning='터널이 종료됐습니다. 다시 적용하세요.';proc=null;auth=null;win?.webContents.send('link-warning',warning)}})
            require('readline').createInterface({input:child.stdout}).once('line',line=>{
            clearTimeout(timer);if(!/^\d+$/.test(line))return bad(line)
            resolve({child,user,pass,host:'127.0.0.1',port:+line})
@@ -144,12 +144,10 @@ jobs:
           }
           function state(){const {pass,conf,...v}=active;return {...v,saved:!!pass,warning}}
           function open(){
-           if(win){win.show();win.focus();return}
-           win=new BrowserWindow({width:540,height:740,minWidth:430,minHeight:510,title:'BitChord Link',backgroundColor:'#101115',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'panel.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,partition:'link-panel'}})
-           win.on('closed',()=>{win=null;pending=null})
-           win.webContents.on('will-navigate',e=>e.preventDefault())
-           win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
-           win.loadFile(path.join(__dirname,'panel.html'))
+           if(win&&!win.isDestroyed()&&win.webContents.getURL().startsWith('app://bitchord/')){
+            if(win.isMinimized())win.restore()
+            win.show();win.focus();win.webContents.send('link-open')
+           }
           }
           async function probe(label,url,speed=false){
            const t=Date.now()
@@ -160,7 +158,8 @@ jobs:
            return label+'   '+result
            }catch{return label+'   연결 실패'}
           }
-          async function init(){
+          async function init(main){
+           win=main
            s=session.defaultSession
            file=path.join(app.getPath('userData'),'link.dat')
            app.on('login',(e,w,d,i,cb)=>{
@@ -173,21 +172,24 @@ jobs:
            try{if(first) active=defaults;else await route(JSON.parse(safeStorage.decryptString(await fs.promises.readFile(file))),false)}
            catch{active=defaults;warning='설정 복원 실패 · 다시 적용할 때까지 연결 차단';await s.setProxy({mode:'fixed_servers',proxyRules:'http://127.0.0.1:1'})}
            ipcMain.handle('link',async(e,cmd,v)=>{
-           if(e.sender!==win?.webContents||e.senderFrame!==e.sender.mainFrame||busy)return {error:'잠시 후 다시 시도하세요.'}
+           if(e.sender!==win?.webContents||e.senderFrame!==e.sender.mainFrame||!e.senderFrame.url.startsWith('app://bitchord/')||!['read','save','pick','test'].includes(cmd)||(cmd!=='read'&&busy))return {error:'잠시 후 다시 시도하세요.'}
+           if(cmd==='read')return state()
            busy=true
            try{
            if(cmd==='pick'){
            const r=await dialog.showOpenDialog(win,{filters:[{name:'WireGuard',extensions:['conf']}],properties:['openFile']})
            if(r.canceled)return {}
            const p=r.filePaths[0]
-           if(fs.statSync(p).size>65536)throw Error('64 KiB 이하 파일만 지원합니다.')
-           pending={name:path.basename(p),conf:fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'')}
-           return {name:pending.name}
+           if(path.extname(p).toLowerCase()!=='.conf'||(await fs.promises.stat(p)).size>65536)throw Error('64 KiB 이하 파일만 지원합니다.')
+           pending={token:crypto.randomUUID(),name:path.basename(p),conf:(await fs.promises.readFile(p,'utf8')).replace(/^\uFEFF/,'')}
+           return {name:pending.name,token:pending.token}
            }
            if(cmd==='save'){
-           const c={...active,...(pending||{})}
+           if(v.token&&v.token!==pending?.token)throw Error('파일을 다시 선택하세요.')
+           const c={...active,...(v.token?{name:pending.name,conf:pending.conf}:{})}
            for(const k of ['mode','type','host','port','user','dns','mtu'])c[k]=String(v[k]).trim()
            c.pass=v.pass||(!v.clear&&c.host===active.host&&c.port===active.port&&c.type===active.type&&c.user===active.user?active.pass:'')
+           if(c.type==='socks5'){c.user='';c.pass=''}
            await route(c,true);pending=null
            }
            if(cmd==='test')return {result:(await Promise.all([probe('Google 로그인','https://accounts.google.com/'),probe('YouTube Music','https://music.youtube.com/'),probe('Cloudflare','https://speed.cloudflare.com/__down?bytes=1000000',true)])).join('\n')}
@@ -195,66 +197,176 @@ jobs:
            }catch(err){return {error:err.code?'파일을 읽거나 저장할 수 없습니다.':err.message}}
            finally{busy=false}
            })
-           app.on('browser-window-created',(_,w)=>{
-           const wc=w.webContents
-           wc.on('before-input-event',(e,i)=>{if(i.type==='keyDown'&&i.control&&i.shift&&i.code==='KeyP'){e.preventDefault();open()}})
-           wc.on('context-menu',(_,p)=>{if(!p.isEditable&&wc.getURL().startsWith('app://bitchord/'))Menu.buildFromTemplate([{label:'네트워크 설정    Ctrl+Shift+P',click:open}]).popup({window:w})})
-           })
-           if(first||warning)setTimeout(()=>{if(require('./startup.cjs').ok())open()},1600)
+           if(win){
+            const wc=win.webContents
+            wc.on('before-input-event',(e,i)=>{if(i.type==='keyDown'&&i.control&&i.shift&&!i.alt&&(i.code==='KeyP'||i.key?.toLowerCase()==='p')){e.preventDefault();open()}})
+            wc.on('context-menu',(_,p)=>{if(!p.isEditable&&wc.getURL().startsWith('app://bitchord/'))Menu.buildFromTemplate([{label:'네트워크 설정    Ctrl+Shift+P',click:open}]).popup({window:win})})
+            win.once('closed',()=>{win=null;pending=null})
+           }
           }
           module.exports={init,open,route,state}
           
           END_SOURCE
-          cat >'src/out/panel.cjs' <<'END_SOURCE'
-          const {ipcRenderer,contextBridge}=require('electron')
-          contextBridge.exposeInMainWorld('link',{run:(c,v)=>ipcRenderer.invoke('link',c,v),warn:f=>ipcRenderer.on('warn',(_,t)=>f(t))})
+          cat >>'src/out/preload.cjs' <<'END_SOURCE'
+
+          ;(()=>{
+           const {contextBridge,ipcRenderer}=require("electron")
+           if(!location.href.startsWith("app://bitchord/"))return
+           contextBridge.exposeInMainWorld("bitNetwork",{
+            run:(cmd,value)=>ipcRenderer.invoke("link",cmd,value),
+            warn:fn=>{const cb=(_,v)=>fn(v);ipcRenderer.on("link-warning",cb);return ()=>ipcRenderer.removeListener("link-warning",cb)},
+            onOpen:fn=>ipcRenderer.on("link-open",()=>fn())
+           })
+          })()
           END_SOURCE
-          cat >'src/out/panel.html' <<'END_SOURCE'
-          <!doctype html><html lang="ko"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'self'"><title>BitChord Link</title>
-          <style>
-          *{box-sizing:border-box}body{color:#f7f7fa;background:#101115;margin:26px;font:14px/1.55 'Segoe UI','Malgun Gothic',sans-serif;color-scheme:dark}h1{font-size:28px;letter-spacing:-1px;margin:6px 0 16px}small{color:#9da8bc;letter-spacing:1px}b{color:#85e5cb}section{padding:17px;margin:14px 0;background:#1b1d24;border-radius:18px}button,input,select{font:inherit;padding:10px 12px;border-radius:11px;border:1px solid #383d4b;color:white;background:#12141a;width:100%;min-width:0}label{flex:1;min-width:0;color:#c8cdd9}input,select{margin-top:5px}button{cursor:pointer;background:#303441;font-weight:600}button:hover{filter:brightness(1.24)}button:disabled{opacity:.5;cursor:wait}#save,.on{background:#84e2c8;color:#102820;border-color:transparent}nav,div{display:flex;gap:8px;margin:10px 0}p{color:#b0b8c8;overflow-wrap:anywhere;margin:9px 0}output{white-space:pre-wrap;color:#a9d6ff;display:block;margin-top:12px;overflow-wrap:anywhere}#clear{width:auto}
-          </style>
-          <small>BITCHORD <b>LINK</b>　 /　 CTRL + SHIFT + P</small><h1>네트워크 설정</h1>
-          <b id="current"></b>
-          <nav><button id="system">시스템</button><button id="manual">수동 프록시</button><button id="wg">WireGuard</button></nav>
-          <section id="systemBox"><strong>Windows 설정 사용</strong><p>BitChord 전용 프록시를 끄고 시스템 연결 설정을 따릅니다.</p></section>
-          <section hidden id="manualBox"><label>프록시 유형<select id="type"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5 · 인증 없음</option></select></label>
-          <div><label style="flex:2">호스트<input id="host" placeholder="proxy.example.com"></label><label>포트<input id="port" placeholder="8080"></label></div>
-          <div><label>사용자 이름<input id="user" autocomplete="off"></label><label>비밀번호<input id="pass" type="password" autocomplete="off"></label></div>
-          <label><input id="clear" type="checkbox"> 저장된 비밀번호 지우기</label></section>
-          <section hidden id="wgBox"><button id="pick">＋　WireGuard .conf 불러오기</button><p id="filename"></p>
-          <div><label style="flex:2">DNS 주소<input id="dns" placeholder="파일 설정 사용"></label><label>MTU<input id="mtu" placeholder="기본값"></label></div>
-          <p>숫자 IP로 된 서버 한 개와 터널 DNS를 지원합니다. Windows 전체의 VPN 설정은 변경하지 않습니다.</p></section>
-          <div><button id="save">저장 및 적용</button><button id="test">현재 연결 테스트</button></div>
-          <p>적용 시 재생 중인 연결이 끊길 수 있습니다. 테스트는 로그인 페이지와 음악 사이트에 접속하고 Cloudflare에서 1 MB를 받습니다.</p>
-          <output id="msg" role="status"></output><script src="ui.js"></script></html>
-          END_SOURCE
-          cat >'src/out/ui.js' <<'END_SOURCE'
-          const $=id=>document.getElementById(id),modes=['system','manual','wg'],fields=['type','host','port','user','pass','dns','mtu']
-          let mode
-          function select(m){mode=m;for(const id of modes){$(id+'Box').hidden=id!==m;$(id).classList.toggle('on',id===m)}}
-          for(const id of modes)$(id).onclick=()=>select(id)
-          async function run(cmd){
-           const buttons=document.querySelectorAll('button,input,select')
-           buttons.forEach(b=>b.disabled=true)
-           $('msg').textContent='처리 중…'
-           try{
-           const r=await window.link.run(cmd,{mode,clear:$('clear').checked,...Object.fromEntries(fields.map(k=>[k,$(k).value]))})
-           if(r.error){$('msg').textContent=r.error;return}
-           if(cmd==='pick'){if(r.name){$('filename').textContent=r.name;$('dns').value=$('mtu').value=''}$('msg').textContent='';return}
-           if(cmd==='test'){$('msg').textContent=r.result;return}
-           select(r.mode)
-           for(const k of fields)$(k).value=r[k]||''
-           $('clear').checked=false;$('pass').placeholder=r.saved?'저장됨':'선택 사항'
-           $('filename').textContent=r.name||'선택한 파일 없음'
-           $('current').textContent=r.warning?'연결 차단':'적용 중　·　'+$(mode).textContent+(mode==='wg'?'  /  '+r.name:mode==='manual'?'  /  '+r.host:'')
-           $('msg').textContent=r.warning||(cmd==='save'?'설정을 적용했습니다. 연결 테스트로 접속을 확인하세요.':'')
-           }finally{buttons.forEach(b=>b.disabled=false)}
+          cat >'src/renderer/assets/NetworkPage.js' <<'END_SOURCE'
+          import {i as interop} from "./rolldown-runtime-COiEfhsA.js"
+          import {n as react} from "./react-Dm4kInid.js"
+          import {t as Header} from "./PageHeader-D4k3__Bm.js"
+          import {t as ui} from "./settingsStyles-BR86IofQ.js"
+          const React=interop(react(),1),h=React.createElement
+          const modes={system:"시스템",manual:"수동 프록시",wg:"WireGuard"}
+          const api=window.bitNetwork
+          const initial={mode:"system",type:"http",host:"",port:"",user:"",pass:"",dns:"",mtu:"",name:"",clear:false}
+          const line=(label,hint)=>h("span",{className:ui.rowText},label,hint&&h("span",{className:ui.rowDetail,style:{overflowWrap:"anywhere"}},hint))
+          const card=(...rows)=>h("section",{className:ui.group},...rows)
+          const heading=(value,first)=>h("h2",{className:first?ui.sectionHeaderFirst:ui.sectionHeader},value)
+          const foot=text=>h("p",{className:ui.footer},text)
+          const check=h("svg",{width:19,height:19,viewBox:"0 0 24 24",className:"text-key","aria-hidden":true},h("path",{d:"m5 12 4 4L20 5",fill:"none",stroke:"currentColor",strokeWidth:2.5,strokeLinecap:"round",strokeLinejoin:"round"}))
+          export default function NetworkPage(){
+           const [draft,set]=React.useState(initial),[active,save]=React.useState(null),[busy,wait]=React.useState("read"),[note,show]=React.useState(""),[test,result]=React.useState(""),[warn,alert]=React.useState("")
+           const dirty=React.useRef(false)
+           function change(values){dirty.current=true;set(old=>({...old,...values}));show("")}
+           function reset(value){save(value);set({...initial,...value});dirty.current=false;alert(value.warning||"")}
+           React.useEffect(()=>{
+            let live=true
+            api.run("read").then(v=>{if(live){if(v.error)show(v.error);else reset(v)}}).catch(()=>live&&show("설정을 읽을 수 없습니다.")).finally(()=>live&&wait(""))
+            const remove=api.warn(t=>{alert(t);result("")})
+            return ()=>{live=false;remove()}
+           },[])
+           async function action(cmd){
+            if(busy)return
+            wait(cmd);show("")
+            if(cmd!=="pick")result("")
+            try{
+             const v=await api.run(cmd,cmd==="save"?draft:undefined)
+             if(v.error){show(v.error);return}
+             if(cmd==="pick"){if(v.name)change({name:v.name,token:v.token,dns:"",mtu:""})}
+             if(cmd==="save"){reset(v);show("설정을 저장하고 적용했습니다.")}
+             if(cmd==="test")result(v.result)
+            }catch{show("요청을 처리하지 못했습니다. 다시 시도해 주세요.")}
+            finally{wait("")}
+           }
+           const locked=!!busy||!active
+           function field(k,label,placeholder,type="text"){
+            return h("label",{className:ui.controlRow},label,h("input",{className:ui.input,id:"net-"+k,style:{maxWidth:"60%",minWidth:0},type,value:draft[k],disabled:locked,placeholder,autoComplete:"off",spellCheck:false,inputMode:["port","mtu"].includes(k)?"numeric":undefined,onChange:e=>change({[k]:e.target.value})}))
+           }
+           const desc=active?.mode==="manual"?active.type.toUpperCase()+" · "+active.host+":"+active.port:active?.mode==="wg"?active.name:"Windows 설정 사용"
+           return h("div",{className:ui.centered,id:"net-page",lang:"ko"},
+            h(Header,{title:"네트워크",back:true,fallback:"/settings"}),
+            h("div",{className:ui.body},
+             heading("연결 방식",true),
+             card(...Object.entries(modes).map(([k,v])=>h("button",{key:k,id:"net-"+k,type:"button",className:ui.row+" "+ui.linkRow,"aria-pressed":draft.mode===k,disabled:locked,onClick:()=>change({mode:k})},v,draft.mode===k&&check))),
+             foot("BitChord에서만 적용됩니다. Windows의 네트워크 설정은 그대로 유지됩니다."),
+             draft.mode==="manual"&&h(React.Fragment,null,heading("프록시 서버"),card(
+              h("label",{className:ui.controlRow},"유형",h("select",{id:"net-type",className:ui.input,style:{maxWidth:"60%"},disabled:locked,value:draft.type,onChange:e=>change({type:e.target.value})},...["http","https","socks5"].map(k=>h("option",{key:k,value:k},k.toUpperCase())))),
+              field("host","호스트","proxy.example.com"),field("port","포트","8080"),
+              draft.type!=="socks5"&&field("user","사용자 이름","선택 사항"),
+              draft.type!=="socks5"&&field("pass","비밀번호",draft.saved&&!draft.clear?"저장됨":"선택 사항","password"),
+              draft.saved&&draft.type!=="socks5"&&h("label",{className:ui.controlRow},"저장된 비밀번호 지우기",h("input",{type:"checkbox",className:ui.switch,checked:draft.clear,disabled:locked,onChange:e=>change({clear:e.target.checked,pass:""})}))),
+              draft.type==="socks5"&&foot("SOCKS5는 인증이 없는 서버만 지원합니다.")),
+             draft.mode==="wg"&&h(React.Fragment,null,heading("WireGuard"),card(
+              h("button",{type:"button",id:"net-pick",className:ui.row+" "+ui.linkRow,disabled:locked,onClick:()=>action("pick")},line("설정 파일",draft.name||"선택한 파일 없음"),h("span",{className:ui.inlineLink},".conf 불러오기")),
+              field("dns","DNS","파일 설정 사용"),field("mtu","MTU","파일 설정 사용")),
+              foot("서버 한 개와 숫자 IP 주소를 지원합니다. DNS 주소는 쉼표로 구분하세요.")),
+             h("div",{style:{display:"flex",justifyContent:"flex-end",alignItems:"center",gap:12,marginTop:16}},
+              dirty.current&&h("button",{className:ui.secondaryButton,disabled:locked,onClick:()=>reset(active)},"변경 취소"),
+              h("button",{className:ui.primaryButton,id:"net-save",disabled:locked||!dirty.current,onClick:()=>action("save")},busy==="save"?"적용 중…":"저장 및 적용")),
+             note&&h("p",{role:"status",className:ui.footer},note),
+             heading("현재 적용된 연결"),
+             card(h("div",{className:ui.row},line(warn?"연결 확인 필요":modes[active?.mode]||"불러오는 중…",warn||desc),h("button",{id:"net-test",className:ui.secondaryButton,disabled:locked,onClick:()=>action("test")},busy==="test"?"테스트 중…":"연결 테스트")),
+              ...test.split("\n").filter(Boolean).map((v,i)=>{const [k,x]=v.split(/\s{3,}/);return h("div",{key:i,className:ui.row},k,h("span",{className:ui.value},x))})),
+             foot("Google 로그인과 YouTube Music 접속을 확인하고 Cloudflare에서 1 MB를 받아 속도를 측정합니다.")))
           }
-          for(const k of ['pick','save','test'])$(k).onclick=()=>run(k)
-          window.link.warn(t=>{$('msg').textContent=t;$('current').textContent='터널 종료'})
-          run('read')
           END_SOURCE
+          cat >'render.cjs' <<'END_SOURCE'
+          const fs=require('fs'),path=require('path')
+          const base=process.argv[2]
+          function change(file,pairs){
+           const p=path.join(base,"assets",file)
+           let code=fs.readFileSync(p,"utf8")
+           for(const [k,v] of pairs){
+            if(code.split(k).length!==2)throw Error("Unexpected renderer "+k)
+            code=code.replace(k,()=>v)
+           }
+           fs.writeFileSync(p,code)
+          }
+          const icon='const NetworkIcon=a({name:"network",size:24,node:[["rect",{x:9,y:3,width:6,height:5,rx:1,key:"a"}],["rect",{x:2,y:16,width:6,height:5,rx:1,key:"b"}],["rect",{x:16,y:16,width:6,height:5,rx:1,key:"c"}],["path",{d:"M12 8v4M5 16v-4h14v4",key:"d"}]]});'
+          change('SettingsPage-DYw-lM2g.js',[
+           ['function z(){',icon+'function z(){'],
+           ['b=m||h||_', 'networkMatch=!!window.bitNetwork&&o("네트워크 프록시 network proxy wireguard http https socks5 dns mtu"),b=networkMatch||m||h||_'],
+           ['title:`Desktop`,value:L})','title:`Desktop`,value:L}),networkMatch&&(0,j.jsx)(N,{to:"/settings/network",icon:(0,j.jsx)(NetworkIcon,{size:20}),title:"네트워크",value:"프록시 및 WireGuard"})']
+          ])
+          change('index-DGJuLob5.js',[
+           ['{path:`/settings/desktop`,','{path:"/settings/network",load:()=>import("./NetworkPage.js"),skeleton:(0,z.jsx)(Da,{})},{path:`/settings/desktop`,'],
+           ['(0,aa.createRoot)(document.getElementById(`root`))','window.bitNetwork?.onOpen(()=>{if(location.pathname!=="/settings/network")Jx.navigate("/settings/network")});(0,aa.createRoot)(document.getElementById(`root`))']
+          ])
+          END_SOURCE
+          cat >'ui-test.cjs' <<'END_SOURCE'
+
+          ;(()=>{
+           const {app,BrowserWindow,dialog}=require('electron'),fs=require('fs'),assert=require('assert')
+           const delay=t=>new Promise(r=>setTimeout(r,t))
+           const log=x=>fs.appendFileSync('ui.log',x+'\n')
+           const fail=e=>{log(e.stack||String(e));app.exit(1)}
+           dialog.showMessageBox=async()=>({response:1})
+           setTimeout(()=>fail(Error('UI time limit')),55000)
+           app.whenReady().then(async()=>{
+            await delay(5200)
+            const wins=BrowserWindow.getAllWindows()
+            log(JSON.stringify(wins.map(w=>[w.webContents.getURL().split('?')[0].slice(0,60),w.isVisible()])))
+            assert(!wins.some(w=>w.webContents.getURL().includes('panel.html')))
+            const w=wins.find(w=>w.webContents.getURL().startsWith('app://bitchord/'))
+            const wc=w.webContents
+            wc.on('console-message',(_,info)=>{if(info.level==='error')log(String(info.message).slice(0,160))})
+            const js=x=>wc.executeJavaScript(x)
+            const snap=async name=>{await delay(500);fs.writeFileSync(name+'.png',(await wc.capturePage()).toPNG())}
+            const has=async sel=>{for(let i=0;i<50;i++){if(await js('!!document.querySelector('+JSON.stringify(sel)+')'))return;await delay(100)}await snap('missing');throw Error('missing '+sel)}
+            const click=async sel=>{await has(sel);await js('document.querySelector('+JSON.stringify(sel)+').click()');await delay(260)}
+            await wc.loadURL('app://bitchord/settings')
+            const row='a[href="/settings/network"]'
+            await has(row);await snap('settings')
+            await click(row);await has('#net-manual:not(:disabled)')
+            await click('#net-manual');await snap('manual')
+            await click('#net-save')
+            assert((await js('document.body.innerText')).includes('포트'))
+            await click('#net-wg');await snap('wg')
+            await js('history.back()');await has(row)
+            w.show();w.focus();wc.focus()
+            await delay(600)
+            for(let type of ['keyDown','keyUp'])wc.sendInputEvent({type,keyCode:'P',modifiers:['control','shift']})
+            await has('#net-system:not(:disabled)')
+            assert(await js('location.pathname==="/settings/network"'))
+            log('PASS menu + back + Ctrl Shift P + validation')
+            const key=()=>require('crypto').randomBytes(32).toString('base64')
+            const path=require('path').resolve('demo.conf')
+            fs.writeFileSync(path,'[Interface]\nAddress=10.4.0.2/32\nDNS=10.4.0.1\nPrivateKey='+key()+'\n[Peer]\nPublicKey='+key()+'\nEndpoint=192.0.2.1:51820\nAllowedIPs=0.0.0.0/0')
+            dialog.showOpenDialog=async()=>({canceled:false,filePaths:[path]})
+            await click('#net-wg');await click('#net-pick')
+            assert((await js('document.body.innerText')).includes('demo.conf'))
+            await click('#net-save')
+            await has('#net-system:not(:disabled)')
+            assert((await wc.session.resolveProxy('https://music.youtube.com')).includes('127.0.0.1:'))
+            await click('#net-system');await click('#net-save')
+            await has('#net-manual:not(:disabled)')
+            assert(!(await wc.session.resolveProxy('https://music.youtube.com')).includes('127.0.0.1:'))
+            log('PASS import + apply + system')
+            fs.writeFileSync('ui-ok.txt','PASS')
+            app.exit(0)
+           }).catch(fail)
+          })()
+          END_SOURCE
+          node render.cjs src/renderer
           cat >'setup.nsi' <<'END_SOURCE'
           Unicode true
           RequestExecutionLevel user
@@ -291,10 +403,7 @@ jobs:
           const link=require('./link.cjs')
           app.whenReady().then(async()=>{
            await link.init()
-           link.open()
-           await new Promise(r=>setTimeout(r,2300))
-           const w=BrowserWindow.getAllWindows()[0]
-           assert((await w.webContents.executeJavaScript('document.getElementById("current").textContent')).includes('시스템'))
+           assert.equal(BrowserWindow.getAllWindows().length,0)
            const s=session.defaultSession, config={...link.state(),pass:'',conf:''}
            console.log('baseline',await s.resolveProxy('https://music.youtube.com'))
            const seen=new Set()
@@ -407,7 +516,7 @@ jobs:
            reveal(w)
            await loading
            limit('network',18000)
-           await require('./link.cjs').init()
+           await require('./link.cjs').init(w)
            limit('app-services',12000)
           }
           function watch(win){
@@ -638,7 +747,7 @@ jobs:
         run: |
           Copy-Item src/out/link.cjs link.bak
           $src=Get-Content link.bak -Raw
-          $hook='async function init(){'
+          $hook='async function init(main){'
           if(!$src.Contains($hook)){throw 'missing hook'}
           $src.Replace($hook,$hook+' Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,8500); await new Promise(()=>{});') | Set-Content src/out/link.cjs -Encoding utf8
           npx asar pack src app/resources/app.asar --unpack '*.node'
@@ -654,6 +763,21 @@ jobs:
           if(!(Select-String -Path $log -Pattern 'timeout-or-error network') -or (Select-String -Path $log -Pattern ' loaded$')){throw 'timeout missing'}
           taskkill /T /F /PID $p.Id
           Copy-Item link.bak src/out/link.cjs -Force
+      - name: Test integrated settings in Windows Electron
+        run: |
+          cp src/out/main.cjs main.bak
+          cat ui-test.cjs >>src/out/main.cjs
+          npx asar pack src app/resources/app.asar --unpack '*.node'
+          'app/BitChord Link.exe' --user-data-dir="$(cygpath -w "$PWD/ui-profile")" >out.log 2>&1 || { cat ui.log; tail -12 out.log; exit 1; }
+          cat ui.log
+          test -f ui-ok.txt
+          cp main.bak src/out/main.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: views
+          path: '*.png'
+          retention-days: 1
       - name: Verify routes in Electron
         run: |
           cp test.cjs src/out/main.cjs
