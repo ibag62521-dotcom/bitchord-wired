@@ -1,0 +1,26 @@
+name: BitChord Link for Windows
+on:
+  push:
+    branches: [build/link-windows-111]
+    paths: ['.github/workflows/inspect-win.yml','windows-link/**']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify official PC package
+        run: |
+          curl -fLsS https://github.com/TeamBitChord/BitChord-PC/releases/download/v1.11/BitChord-1.11.0-win-x64.exe -o stock.exe
+          echo '5e3a41f7ffdefcb62da48e0742d4b8f152c9870d616cde9c8d1e030874c52eb5  stock.exe' | sha256sum -c
+          7z x stock.exe -ostock >/dev/null
+          7z x 'stock/$PLUGINSDIR/app-64.7z' -oapp >/dev/null
+          npm install --no-audit --no-fund @electron/asar@4
+          npx asar extract app/resources/app.asar src
+          node -e "let s=require('fs').readFileSync('src/out/main.cjs','utf8'); for(let k of ['function appRoot(', 'function ensureAppFolders(', 'function readStore(', 'class FileStorage','var FileStorage =','function restoreSession(','.whenReady().then(async','function serveBridge(','function installHeaderRules(']) {let i=s.indexOf(k);console.log(k,i,i<0?'':s.slice(i,i+680))}"
