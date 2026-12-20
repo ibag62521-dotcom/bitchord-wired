@@ -1,3 +1,9 @@
+# BitChord Link — independent modification
+
+This repository is maintained by [ibag62521-dotcom](https://github.com/ibag62521-dotcom). The original BitChord documentation below is preserved for attribution and context. Upstream maintainers are responsible for their own project only. Report Link issues and proposals to this repository. Do not share personal configuration or account credentials.
+
+---
+
 # Maintainers
 
 This document lists the maintainers responsible for BitChord.

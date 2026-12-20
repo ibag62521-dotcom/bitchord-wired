@@ -1,0 +1,98 @@
+name: Link public release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/link-publication.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: link-public-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: link-2026.12.20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download tested builds and verify exact checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-files android-tested pc-tested
+          gh run download 50503622121 -R "$GITHUB_REPOSITORY" -n Bitchord-Link-1.11.1 -D android-tested
+          gh run download 50589326984 -R "$GITHUB_REPOSITORY" -n LinkSetup -D pc-tested
+          echo 'ee99f33cf636f96d84f09e90ab7ad0a21a53418e4f28cfc9a091f957458bf716  android-tested/Bitchord-Link-arm64-v8a.apk' | sha256sum -c
+          echo '2accd66fc8f328b334be65ceb355b7116830cf7dc9a28cfb75601ece0f2cffb6  pc-tested/BitChord-Link-1.11.0-win-x64.exe' | sha256sum -c
+          cp android-tested/Bitchord-Link-arm64-v8a.apk release-files/BitChord-Link-Android-arm64-v8a.apk
+      - uses: actions/checkout@v4
+        with:
+          repository: kushagrasinghx/BitChord
+          ref: 99f43f42ae37dedf3f5f021b1ede437662198f7b
+          path: source/android-original
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 2b45c3eb13438400f60fa3191a7782304e09b98f
+          path: source/android-link
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TeamBitChord/BitChord-PC
+          ref: d752d3f5bfef76a476291ada957e6168519cdcdf
+          path: source/pc-original
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: dcee59eec92511a3375509911463487f8def4060
+          path: source/pc-link
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: seo-rii/morphe-patches
+          ref: d03b7439f517eeed13d12edc1f922ee0e640cd13
+          path: source/wireguard
+          persist-credentials: false
+      - name: Prepare source and license archives
+        run: |
+          set -euo pipefail
+          for component in android-original android-link pc-original pc-link wireguard; do
+            test -f "source/$component/LICENSE"
+            git -C "source/$component" archive --format=tar.gz --prefix="$component/" HEAD > "release-files/source-$component.tar.gz"
+            test -s "release-files/source-$component.tar.gz"
+            if git -C "source/$component" ls-files | grep -Ei '(^|/)(keystore\.properties|\.env|[^/]+\.(p12|jks|key|pem|conf))$'; then
+              echo 'Review possible sensitive files before publishing.'; exit 1
+            fi
+          done
+          cp SOURCE-LINK.md LICENSE release-files/
+          cp source/pc-original/LICENSE pc-tested/LICENSE.txt
+          cp source/wireguard/LICENSE pc-tested/WireGuard-integration-LICENSE.txt
+          test ! -f source/wireguard/NOTICE || cp source/wireguard/NOTICE pc-tested/WireGuard-integration-NOTICE.txt
+          cp SOURCE-LINK.md pc-tested/
+          zip -j release-files/BitChord-Link-Windows-x64.zip pc-tested/*
+          (cd release-files && sha256sum * > /tmp/link-checksums && mv /tmp/link-checksums SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - name: Publish verified release with source alongside binaries
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite published assets."
+            exit 1
+          fi
+          cat > /tmp/link-release.md <<'NOTES'
+          Independent unofficial BitChord modification / 비공식 개조판.
+
+          - Android ARM64: 1.11.1.8 (APK).
+          - Windows x64: 1.11.0 Link (ZIP).
+          - Verified CI builds, not fully tested on physical devices or with real account/VPN connections.
+          - Windows installer has no Authenticode signature.
+
+          Original projects: [BitChord Android](https://github.com/kushagrasinghx/BitChord) by Kushagra Singh and contributors, [BitChord PC](https://github.com/TeamBitChord/BitChord-PC) by TeamBitChord and contributors. [WireGuard integration](https://github.com/seo-rii/morphe-patches) and [04pril](https://github.com/04pril/BitChord-Android). This release is not endorsed by the upstream developers.
+
+          GPLv3. The source archives below include pinned upstream revisions, modifications and build scripts. Read SOURCE-LINK.md for build instructions and limitations. Verify downloads using SHA256SUMS.txt. Report Link issues to this fork; never upload personal keys or proxy credentials.
+          NOTES
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitChord Link · Android 1.11.1.8 / Windows 1.11.0" --notes-file /tmp/link-release.md --draft release-files/*
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false

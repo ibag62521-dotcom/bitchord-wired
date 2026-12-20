@@ -1,156 +1,36 @@
-<div align="center">
+# BitChord Link
 
-<br/>
-<br/>
+**Independent, unofficial modification of BitChord · 비공식 커뮤니티 개조판**
 
-<img src="Logo.png" alt="BitChord app icon" width="200" />
+BitChord Link는 앱 내부 네트워크 설정과 연결 안정성을 개선하는 독립 프로젝트입니다. 원작자 Kushagra Singh, TeamBitChord 및 원본 기여자에게 모든 원작의 공로를 돌립니다. 공식 릴리스나 원작자의 보증을 의미하지 않습니다.
 
-# BitChord
+## 다운로드 · Downloads
 
-### Aesthetic YouTube Music Client
+| 플랫폼 | 최신 테스트 빌드 | 설치 |
+| --- | --- | --- |
+| Android (ARM64) | 1.11.1.8 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.20/BitChord-Link-Android-arm64-v8a.apk) |
+| Windows 11 (x64) | 1.11.0 Link · 기반 BitChord PC 1.11 | [ZIP 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.20/BitChord-Link-Windows-x64.zip) |
 
-<br/>
+[전체 릴리스 / 이전 버전](https://github.com/ibag62521-dotcom/bitchord-wired/releases) · [다운로드 안내](https://ibag62521-dotcom.github.io/bitchord-wired/) · [변경 기록](CHANGELOG-LINK.md) · [소스와 라이선스](SOURCE-LINK.md)
 
-[![Latest release](https://img.shields.io/github/v/release/kushagrasinghx/BitChord?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/releases)
-[![License](https://img.shields.io/github/license/kushagrasinghx/BitChord?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/blob/main/LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/kushagrasinghx/BitChord/total?style=for-the-badge&labelColor=0d1117)](https://github.com/kushagrasinghx/BitChord/releases)
-[![Listening now](https://api.bitchord.kushagrasingh.in/api/stats/live/badge.svg)](https://api.bitchord.kushagrasingh.in/api/stats/live)
+Android는 ARM64 기기용 APK입니다. 이전 Link 설치와 서명이 같을 때 업데이트할 수 있습니다. Windows는 ZIP 압축을 먼저 풀고 설치 프로그램을 실행하세요. Windows 설치 프로그램은 Authenticode 서명이 없습니다. 보안 경고를 무시하거나 보호 기능을 해제하지 마세요. 해시가 일치하는지 확인하고 평가 후 사용하세요. 실기기 및 실제 계정 로그인·VPN 서버 연결은 모든 경우에 테스트되지 않았습니다.
 
-<br/>
+## Link 변경 사항
 
-[**Download**](#download) · [**Features**](#features) · [**Contributing**](#contributing) · [**Support**](#support) · [**Disclaimer**](#disclaimer)
+- Android: WireGuard 설정 파일 가져오기 및 앱 내부 프록시, 연결 설정.
+- Windows: 설정 내 네트워크 페이지, 시스템/수동 프록시/WireGuard 선택, DNS·MTU, 시작 오류 복구.
+- 기존 BitChord 기능을 바탕으로 한 변경이며 서비스 접근이나 재생 품질을 보장하지 않습니다.
 
-<br/>
+## 출처 · Credits
 
-<a href="https://fmhy.net/mobile#youtube-music" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/available/fmhy/cozy.svg" alt="Featured on FMHY" height="55"/></a>
-<a href="https://trendshift.io/repositories/177639?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-177639" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/177639" alt="kushagrasinghx%2FBitChord | Trendshift" width="250" height="55"/></a>
+- Android 원본: [kushagrasinghx/BitChord](https://github.com/kushagrasinghx/BitChord) — [원본 릴리스](https://github.com/kushagrasinghx/BitChord/releases)
+- PC 원본: [TeamBitChord/BitChord-PC](https://github.com/TeamBitChord/BitChord-PC) — [원본 릴리스](https://github.com/TeamBitChord/BitChord-PC/releases)
+- WireGuard 관련 기여: [seo-rii/morphe-patches](https://github.com/seo-rii/morphe-patches), [04pril/BitChord-Android](https://github.com/04pril/BitChord-Android), WireGuard 및 각 의존성 기여자.
+- 개조판 관리: [ibag62521-dotcom](https://github.com/ibag62521-dotcom)
+- [원본 Android 기여자](https://github.com/kushagrasinghx/BitChord/graphs/contributors) · [원본 PC 기여자](https://github.com/TeamBitChord/BitChord-PC/graphs/contributors)
 
-</div>
+개조판 문제는 [이 저장소의 이슈](https://github.com/ibag62521-dotcom/bitchord-wired/issues)에 알려 주세요. 원작 지원은 원본 프로젝트에서 확인하세요. 개인 키, 계정 토큰, 프록시 비밀번호를 첨부하지 마세요.
 
-> [!IMPORTANT]
-> BitChord is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
+## 라이선스 및 권리
 
----
-
-<div align="center">
-
-<img src="Banner.png" alt="BitChord banner" width="100%" />
-
-<h1><a id="features"></a>Features</h1>
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-
-#### Playback
-- **Search, browse and play** anything available on YouTube Music.
-- **Hi-Res lossless audio** — FLAC/ALAC from a configured module source, with YouTube Music as fallback.
-- **Gapless playback with true crossfade**, adjustable 0–12s.
-- **Automix [Beta]** — DJ-style transitions with beat-matching and tempo-stretching.
-- **Offline downloads** — save tracks with embedded metadata.
-- **Local music library** integration.
-- **Background playback** via a proper foreground media session.
-- **Apple-like lyrics animation** — credit to [binimum](https://github.com/binimum/am-lyrics).
-
-#### Connectivity & Accounts
-- **Sign in with your Google account** for personalized content.
-- **Spotify integration** — connect your account to play your playlists and Liked Songs.
-- **Discord Rich Presence** — in-app login, live track/artist/album and progress.
-- **Scrobbling** to Last.fm and ListenBrainz.
-- **Pluggable sources** — add, edit, test and health-check module sources.
-
-    </td>
-    <td width="50%" valign="top">
-
-#### Experience
-- **Animated album canvas** — motion artwork on the now-playing screen.
-- **Word-synced lyrics** — word/syllable-level highlighting from multiple sources.
-- **Lyrics providers** — credit to [lrc.red](https://lrc.red), [BiniLyrics](https://github.com/binimum), [BetterLyrics](https://github.com/better-lyrics/better-lyrics), [PaxSenix](https://lyrics.paxsenix.org), [LyricsPlus](https://github.com/ibratabian17/YouLyPlus), [SimpMusic](https://github.com/maxrave-dev/SimpMusic), [Unison](https://unison.boidu.dev), [Megalobiz](https://www.megalobiz.com), [KuGou](https://www.kugou.com), [LRCLIB](https://lrclib.net), [Musixmatch](https://www.musixmatch.com) and [Genius](https://genius.com).
-- **Dynamic, artwork-driven theming** — Material palette extracted from album art.
-- **Frosted-glass UI** — Telegram-style translucent bars via Haze, Material 3 theming.
-
-#### Controls & Tweaks
-- **Per-network audio quality** — separate quality ceilings for Wi-Fi and mobile data.
-- **Playback speed control** (0.5×–2.0×) and **skip silence**.
-- **Sleep timer** — fixed presets or "stop after this track".
-- **System equalizer** integration.
-- **Bit-perfect USB exclusive output** — sends lossless tracks to a USB DAC unchanged, at each track's own rate and bit depth. Thanks to [Mornye](https://github.com/mornyeapp/Mornye) for the reference.
-- **Stats for nerds** — codec, bit depth, sample rate, and more on the now-playing screen.
-
-    </td>
-  </tr>
-</table>
-
-</div>
-
----
-
-<div align="center">
-
-<h1><a id="download"></a>Download</h1>
-
-<a href="https://github.com/04pril/BitChord-Android/releases/latest" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/supported/android/cozy.svg" alt="Download for Android" height="55"/></a>
-
-Get the signed 4pril Android APK with app-local WireGuard from the [fork releases](https://github.com/04pril/BitChord-Android/releases/latest). Sideloading requires enabling "Install unknown apps" for whichever app you download it with.
-
-
-</div>
-
----
-
-<div align="center">
-
-<h1><a id="contributing"></a>Contributing</h1>
-
-We welcome contributions to BitChord! Please review our [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md) before submitting a Pull Request.
-
-[**Contributing Guide**](CONTRIBUTING.md) · [**Code of Conduct**](CODE_OF_CONDUCT.md) · [**Maintainers**](MAINTAINERS.md) · [**Additional Docs**](ADDITIONAL.md)
-
-### Thanks to all contributors ❤
-
-<a href="https://github.com/kushagrasinghx/BitChord/graphs/contributors">
-  <img src="https://raw.githubusercontent.com/kushagrasinghx/BitChord/contributors/contributors.svg" />
-</a>
-
-</div>
-
----
-
-<div align="center">
-
-<h1><a id="support"></a>Support</h1>
-
-BitChord is free and always will be — if it's earned a spot in your rotation, you can chip in here:
-
-<a href="https://ko-fi.com/kushagrasinghx" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/donate/kofi-singular-alt/cozy.svg" alt="Support me on Ko-fi" height="55"/></a>
-<a href="https://paypal.me/kuxhagrasingh" target="_blank" rel="noopener noreferrer"><img src="https://cdn.jsdelivr.net/gh/JMcrafter26/badges@main/src/assets/donate/paypal-plural/cozy.svg" alt="Support us on PayPal" height="55"/></a>
-
-<br/>
-<img src="upi_support.jpg" alt="UPI Support" width="250" />
-
-</div>
-
----
-
-<div align="center">
-
-<h1><a id="disclaimer"></a>Disclaimer & Legal Notice</h1>
-
-BitChord is an independent, community-driven third-party audio player and client. It is **not** associated with Google LLC, YouTube Music, Deezer, Telegram, or any of their parent companies.
-
-* **No Media Hosting:** BitChord does not host, upload, or store copyrighted music files. It operates strictly as an interface to scan local device storage or stream media directly from public, public-facing, or user-authenticated APIs.
-* **Fair Use & API Usage:** This software is created solely for personal research, educational, and fair-use purposes. The user is entirely responsible for ensuring their usage aligns with their local copyright laws and YouTube Terms of Service.
-* **No Ad-Blocking Guarantee:** While BitChord focuses on providing a clean listening environment, it does not guarantee permanent bypasses or modifications to commercial third-party platform conditions.
-* **Copyleft:** BitChord is free software under the GPLv3. The license does not let anyone forbid others from selling or redistributing copies, but any distribution must come with the Corresponding Source under the same license.
-
-</div>
-
----
-
-<div align="center">
-
-<h1><a id="license"></a>License</h1>
-
-This project is licensed under the **GNU General Public License v3.0 (GPLv3)**. See the [LICENSE](LICENSE) file for details.
-
-</div>
+[GNU GPLv3](LICENSE). 원본 저작권 및 제3자 라이선스 고지는 유지합니다. 자세한 버전별 소스와 빌드 방법은 [SOURCE-LINK.md](SOURCE-LINK.md)를 참조하세요. 소스의 라이선스가 상표 사용 허가를 의미하지는 않습니다. BitChord 명칭은 원본 출처를 식별하기 위해 사용합니다. Link는 BitChord 개발팀, Google, YouTube, Spotify, Apple 및 기타 관련 서비스와 제휴하지 않았습니다. 이 프로젝트는 음악 파일, 로그인 계정, VPN 설정 또는 VPN 서버를 제공하지 않습니다. 관련 서비스 약관 및 법률을 준수하여 사용하세요. 권리 관련 문의는 이 저장소에 남겨 주세요. 보증은 제공하지 않습니다.
