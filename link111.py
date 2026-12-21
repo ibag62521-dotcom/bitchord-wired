@@ -700,70 +700,213 @@ class LoginRouteTest {
 }
 ''')
 
-# Session-only radio feedback. Keep upstream recording, video and artist rules.
+# Local, bounded listening model. Do not personalize shared queues.
 radio=d/'playback/Autoplay.kt'
 service=d/'playback/PlaybackService.kt'
+edit(service,'super.onCreate()', '''super.onCreate()
+        LinkTaste.start(java.io.File(noBackupFilesDir, "link-radio-v2"))''')
+edit(service,'override fun onIsPlayingChanged(isPlaying: Boolean) {','''private var listenStart = 0L
+        private var listened = 0L
+        private fun linkClock(active: Boolean, reset: Boolean = false): Long {
+            val now = SystemClock.elapsedRealtime()
+            if (listenStart > 0L) listened += now - listenStart
+            listenStart = if (active) now else 0L
+            val elapsed = listened
+            if (reset) listened = 0L
+            return elapsed
+        }
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            linkClock(isPlaying)''')
 edit(service,'''            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                invalidateQueueUndo()''','''            if (!ListenTogether.state.value.inParty &&
-                oldPosition.mediaItemIndex != newPosition.mediaItemIndex) {
-                val finished = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
-                val skipped = reason == Player.DISCONTINUITY_REASON_SEEK &&
-                    newPosition.mediaItemIndex == oldPosition.mediaItemIndex + 1 &&
-                    oldPosition.positionMs in 1000L..14999L && exoPlayer.playWhenReady
-                if (finished || skipped) oldPosition.mediaItem?.let {
-                    LinkTaste.observe(it.toSong(), finished)
+                invalidateQueueUndo()''','''            val auto = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+            if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex || auto ||
+                oldPosition.mediaItem?.mediaId != newPosition.mediaItem?.mediaId) {
+                val heard = linkClock(exoPlayer.isPlaying, true)
+                val sample = LinkTaste.pulse
+                LinkTaste.pulse = LinkPulse()
+                val next = reason == Player.DISCONTINUITY_REASON_SEEK &&
+                    newPosition.mediaItemIndex == oldPosition.mediaItemIndex + 1 && exoPlayer.playWhenReady
+                if (!ListenTogether.state.value.inParty && (auto || next)) oldPosition.mediaItem?.let {
+                    val completed = auto && heard >= oldPosition.positionMs * 0.60
+                    LinkTaste.observe(it.toSong(), completed, heard, trackAnalyzer.analysisFor(it.mediaId).bpm, sample)
                 }
             }
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 invalidateQueueUndo()''')
+edit(d/'playback/audio/PrecisionAudioSink.kt','if (decodedFrames <= 0) break','''if (decodedFrames <= 0) break
+            if (isAudible()) com.music.bitchord.playback.LinkTaste.pulse.feed(
+                audioBlock.samples, decodedFrames, channelCount, configuredSampleRate)''')
 edit(radio,'val extra = QueueBuilder.extend(existing, related, limit, preferVideos = videos)',
 '''val shared = ListenTogether.state.value.inParty
     val pool = QueueBuilder.extend(existing, related, if (shared) limit else limit + 24, preferVideos = videos)
     val extra = if (shared) pool else LinkTaste.rank(pool, seedSong, limit)''')
-with radio.open('a') as file:
- file.write('''
+(d/'playback/LinkTaste.kt').write_text(r'''package com.music.bitchord.playback
 
-// A single skip may be contextual. Penalize the recording, never the artist.
-internal object LinkTaste {
-    private data class Signal(val id: String, val artist: String, val finished: Boolean)
-    private val signals = mutableListOf<Signal>()
-    private fun artist(s: Song) = s.artist.substringBefore(", ").trim().lowercase()
+import com.music.bitchord.data.model.Song
+import java.io.File
+import kotlin.math.*
 
-    @Synchronized fun observe(song: Song, finished: Boolean) {
-        if (song.videoId.isBlank()) return
-        signals.add(Signal(song.videoId, artist(song), finished))
-        if (signals.size > 60) signals.removeAt(0)
-    }
-
-    fun rank(pool: List<Song>, seed: Song, limit: Int): List<Song> {
-        val history = synchronized(this) { signals.toList().asReversed() }
-        val affinity = mutableMapOf<String, Double>()
-        val seen = mutableMapOf<String, Double>()
-        history.forEachIndexed { age, event ->
-            val weight = 1.0 / (1 + age / 12.0)
-            if (event.finished && event.artist.isNotBlank())
-                affinity[event.artist] = (affinity[event.artist] ?: 0.0) + weight
-            if (event.id !in seen) seen[event.id] = weight * (if (event.finished) 5 else 12)
+// Single producer per audible sink. No sample is retained, transformed or written.
+internal class LinkPulse {
+    private val envelope = DoubleArray(1500)
+    @Volatile private var size = 0
+    private var phase = 0
+    private var power = 0.0
+    private var diff = 0.0
+    private var total = 0.0
+    private var prev = 0.0
+    fun feed(samples: FloatArray, frames: Int, ch: Int, rate: Int) {
+        if (size >= envelope.size || ch < 1 || rate < 8000) return
+        var i = 0
+        while (i < frames*ch && size < envelope.size) {
+            val x = samples[i].toDouble()
+            power += x*x
+            diff += (x-prev)*(x-prev)
+            prev = x
+            if (++phase >= rate/50) {
+                total += power
+                envelope[size] = sqrt(power/phase)
+                phase = 0
+                power = 0.0
+                size++
+            }
+            i += ch
         }
-        val pending = pool.mapIndexed { i, song ->
-            val key = artist(song)
-            val score = -i.toDouble() + minOf(6.0, 3.0 * (affinity[key] ?: 0.0)) -
-                (seen[song.videoId] ?: 0.0)
-            Triple(song, key, score)
+    }
+    fun features(bpm: Double): List<Int> {
+        val n = size
+        val tempo = bpm.takeIf { it in 40.0..240.0 }?.roundToInt() ?: 0
+        if (n < 150 || !(total > 0.001) || !diff.isFinite()) return listOf(tempo,0,0)
+        val flux = DoubleArray(n) { if (it==0) 0.0 else max(0.0,envelope[it]-envelope[it-1]) }
+        val norm = flux.sumOf { it*it }
+        var beat = tempo
+        if (beat==0 && n>=400 && norm>1e-8) {
+            var best = 0.20
+            for (lag in 16..46) {
+                var dot = 0.0
+                for (i in lag until n) dot += flux[i]*flux[i-lag]
+                if (dot/norm>best) { best=dot/norm; beat=(3000.0/lag).roundToInt() }
+            }
+        }
+        return listOf(beat,(sqrt(diff/total)*100).toInt().coerceIn(1,200),
+            (sqrt(total/n)*100).toInt().coerceIn(1,999))
+    }
+}
+
+internal object LinkTaste {
+    @Volatile var pulse = LinkPulse()
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r,"Link profile").apply { isDaemon=true }
+    }
+    private var file: File? = null
+    private data class Event(val at:Long,val hour:Int,val id:Int,val artist:Int,val genre:Int,
+        val like:Int,val bpm:Int,val color:Int,val energy:Int) {
+        fun encode() = listOf(at,hour,id,artist,genre,like,bpm,color,energy).joinToString(",")
+    }
+    private val log = mutableListOf<Event>()
+    private const val DAY = 86400000L
+    private fun hour() = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+    private fun key(s:Song) = s.artist.substringBefore(", ").trim().lowercase().hashCode()
+    private val styles = listOf("lo-fi","lofi","jazz","metal","rock","hip hop","house","edm","classical","ballad","acoustic","piano","ambient","r&b","k-pop","j-pop","rap","techno","발라드","힙합","재즈","クラシック")
+    private fun genre(s:Song):Int {
+        val text = (s.title+" "+s.albumName.orEmpty()).lowercase()
+        return styles.firstOrNull { text.contains(it) }?.replace("-","")?.hashCode() ?: 0
+    }
+    @Synchronized fun start(path:File) {
+        if (file!=null) return
+        file=path
+        io.execute {
+            runCatching {
+                val rows=path.useLines { lines -> lines.take(512).mapNotNull { line ->
+                    runCatching {
+                        val p=line.split(",").map { it.toLong() }
+                        Event(p[0],p[1].toInt(),p[2].toInt(),p[3].toInt(),p[4].toInt(),
+                            p[5].toInt(),p[6].toInt(),p[7].toInt(),p[8].toInt())
+                    }.getOrNull()
+                }.filter { System.currentTimeMillis()-it.at in 0L..90*DAY }.toList() }
+                synchronized(this) { log.addAll(rows.take(512-log.size)) }
+            }
+        }
+    }
+    @Synchronized fun observe(s:Song,finished:Boolean,ms:Long,bpm:Double,window:LinkPulse) {
+        if(s.videoId.isBlank() || s.isPodcast || ms<1000) return
+        val len=s.durationText?.split(":")?.fold(0L) { n,v -> n*60+(v.toLongOrNull()?:0L) } ?: 0L
+        val ratio=if(len>0) ms/(1000.0*len) else 0.0
+        val like=when { finished || ratio>=0.9 -> 4; ms<15000 -> -5; ratio>=0.65 -> 2; ms<35000 -> -2; else -> 0 }
+        val f=window.features(bpm)
+        log.add(0,Event(System.currentTimeMillis(),hour(),s.videoId.hashCode(),key(s),genre(s),like,f[0],f[1],f[2]))
+        if(log.size>512) log.removeAt(512)
+        file?.let { path -> io.execute {
+            runCatching {
+                val copy=synchronized(this) { log.toList() }
+                val tmp=File(path.path+".tmp")
+                tmp.writeText(copy.joinToString("\n") { it.encode() })
+                tmp.renameTo(path)
+            }
+        } }
+    }
+    fun rank(pool:List<Song>,seed:Song,limit:Int):List<Song> {
+        val now=System.currentTimeMillis()
+        val h=hour()
+        val history=synchronized(this){ log.filter { now-it.at in 0L..90*DAY } }
+        val seedKey=key(seed)
+        val artists=mutableMapOf<Int,Double>()
+        val genres=mutableMapOf<Int,Double>()
+        val seen=mutableMapOf<Int,Event>()
+        val plays=mutableMapOf<Int,Int>()
+        val sound=mutableMapOf<Int,Event>()
+        val links=mutableMapOf<Int,Double>()
+        for ((i,e) in history.withIndex()) {
+            seen.putIfAbsent(e.id,e)
+            if(e.like>0) plays[e.id]=(plays[e.id]?:0)+1
+            if(e.color>0 || e.bpm>0) sound.putIfAbsent(e.artist,e)
+            val age=(now-e.at).toDouble()/DAY
+            val delta=abs(h-e.hour)
+            val weight=0.24/(1+age/21)+(if(i<24 && age<0.125) 1.0/(1+i/6.0) else 0.0)+
+                (if(min(delta,24-delta)<=2) 0.36/(1+age/14) else 0.0)
+            val benefit=max(-0.22,e.like/4.0)*weight
+            if(e.artist!=0) artists[e.artist]=(artists[e.artist]?:0.0)+benefit
+            if(e.genre!=0) genres[e.genre]=(genres[e.genre]?:0.0)+benefit
+            val prior=history.getOrNull(i+1)
+            if(prior!=null && prior.artist==seedKey && seedKey!=0 && prior.like>0 && e.like>0 &&
+                e.at-prior.at in 0..1800000L) links[e.artist]=(links[e.artist]?:0.0)+1.5
+        }
+        val ref=seen[seed.videoId.hashCode()] ?: sound[seedKey]
+        val style=genre(seed)
+        data class Pick(val song:Song,val artist:Int,val score:Double,val fresh:Boolean)
+        val pending=pool.mapIndexed { i,s ->
+            val a=key(s)
+            val id=s.videoId.hashCode()
+            val last=seen[id]
+            val g=genre(s)
+            val f=last ?: sound[a]
+            var sim=0.0
+            if(ref!=null && f!=null) {
+                if(ref.bpm*f.bpm>0) sim+=1.6-abs(ref.bpm-f.bpm).coerceAtMost(50)*0.05
+                if(ref.color*f.color>0) sim+=1.0-min(1.7,abs(ref.color-f.color)/20.0)
+                if(ref.energy*f.energy>0) sim+=0.8-min(1.4,abs(ln(ref.energy.toDouble()/f.energy)))
+            }
+            val penalty=if(last==null) 0.0 else (if(last.like<0) 18.0 else 7.0)/(1+(now-last.at)/21600000.0)
+            val score= -i*0.82 + ((artists[a]?:0.0)*2.3).coerceIn(-2.0,6.5) +
+                (genres[g]?:0.0).coerceIn(-1.0,2.0)+(if(g!=0 && g==style) 2 else 0)+
+                min(3.0,links[a]?:0.0)+min(2,(plays[id]?:0)/2)+sim-penalty
+            Pick(s,a,score,last==null && a!=0 && a !in artists)
         }.toMutableList()
-        val result = mutableListOf<Song>()
-        var last = artist(seed)
-        val counts = mutableMapOf<String, Int>()
-        while (result.size < limit && pending.isNotEmpty()) {
-            val pick = pending.maxByOrNull { (_, key, score) ->
-                score - (if (key.isNotEmpty() && key == last) 4 else 0) - 2 * (counts[key] ?: 0)
+        val out=mutableListOf<Song>()
+        var last=seedKey
+        val count=mutableMapOf<Int,Int>()
+        while(out.size<limit && pending.isNotEmpty()) {
+            val pick=pending.maxByOrNull {
+                val n=count[it.artist]?:0
+                it.score-6.5*n-(if(it.artist!=0 && last==it.artist) 6 else 0)+
+                    (if(it.fresh && n==0 && out.size%5==3) 4 else 0)
             } ?: break
             pending.remove(pick)
-            result.add(pick.first)
-            last = pick.second
-            if (last.isNotEmpty()) counts[last] = (counts[last] ?: 0) + 1
+            out+=pick.song
+            last=pick.artist
+            if(last!=0) count[last]=(count[last]?:0)+1
         }
-        return result
+        return out
     }
 }
 ''')
