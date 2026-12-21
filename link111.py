@@ -836,14 +836,45 @@ internal object LinkTaste {
         val f=window.features(bpm)
         log.add(0,Event(System.currentTimeMillis(),hour(),s.videoId.hashCode(),key(s),genre(s),like,f[0],f[1],f[2]))
         if(log.size>512) log.removeAt(512)
+        save()
+    }
+    private fun save() {
         file?.let { path -> io.execute {
             runCatching {
                 val copy=synchronized(this) { log.toList() }
                 val tmp=File(path.path+".tmp")
                 tmp.writeText(copy.joinToString("\n") { it.encode() })
-                tmp.renameTo(path)
+                check(tmp.renameTo(path))
             }
         } }
+    }
+    // A snapshot contains only bounded numeric playback summaries. The Connect
+    // session provides authentication and encryption. The revision detects change.
+    fun exchange(rows:String): Pair<String,String> {
+        val now=System.currentTimeMillis()
+        require(rows.length<=65536)
+        val incoming=if(rows.isEmpty()) emptyList() else rows.lines().also { require(it.size<=512) }.map { line ->
+            require(line.length<=120)
+            val p=line.split(",")
+            require(p.size==9)
+            val e=Event(p[0].toLong(),p[1].toInt(),p[2].toInt(),p[3].toInt(),p[4].toInt(),
+                p[5].toInt(),p[6].toInt(),p[7].toInt(),p[8].toInt())
+            require(e.hour in 0..23 && e.like in -5..4 && e.bpm in 0..240 &&
+                e.color in 0..200 && e.energy in 0..999 && e.at>0 && e.at<=now+300000)
+            e
+        }
+        val merged=synchronized(this) {
+            val all=(log+incoming).filter { it.at>=now-90*DAY }.distinct()
+                .sortedWith(compareByDescending<Event> { it.at }.thenBy { it.encode() }).take(512)
+            if(all!=log) {
+                log.clear()
+                log.addAll(all)
+                save()
+            }
+            all
+        }
+        val payload=merged.joinToString("\n") { it.encode() }
+        return payload.hashCode().toString() to payload
     }
     fun rank(pool:List<Song>,seed:Song,limit:Int):List<Song> {
         val now=System.currentTimeMillis()
@@ -910,3 +941,69 @@ internal object LinkTaste {
     }
 }
 ''')
+# Reuse only authenticated Connect sessions. Consent belongs to this pairing.
+edit(d/'BitChordApplication.kt','        com.music.bitchord.connect.LanConnect.init(this)','''        com.music.bitchord.playback.LinkTaste.start(java.io.File(noBackupFilesDir, "link-radio-v2"))
+        com.music.bitchord.connect.LanConnect.init(this)''')
+with (d/'connect/ConnectProtocol.kt').open('a') as f:
+ f.write('''
+@Serializable
+@kotlinx.serialization.SerialName("linkTasteV2")
+internal data class LinkTasteFrame(
+    val phase:String,
+    val revision:String = "",
+    val rows:String = ""
+): ConnectMessage
+''')
+lan=d/'connect/LanConnect.kt'
+edit(lan,'    fun forget(id: String) {','''    private val tastePrefs get() = app.getSharedPreferences("link-radio-peers-v2", Context.MODE_PRIVATE)
+    private val _tasteTimes = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val tasteTimes = _tasteTimes.asStateFlow()
+    fun sharesTaste(device: PairedDevice): Boolean =
+        tastePrefs.getLong(device.id, -1L) == device.pairedAt
+    fun setSharesTaste(device: PairedDevice, on: Boolean) {
+        val edit = tastePrefs.edit()
+        if (on) edit.putLong(device.id,device.pairedAt) else edit.remove(device.id)
+        edit.apply()
+        _tasteTimes.update { it - device.id }
+    }
+    private fun syncTaste(from:String, msg:LinkTasteFrame) {
+        val peer = _paired.value.firstOrNull { it.id == from } ?: return
+        val session = sessions[from] ?: return
+        if (!sharesTaste(peer) || msg.phase !in listOf("probe","merge") || msg.rows.length>65536) return
+        scope.launch {
+            runCatching {
+                if (sessions[from] !== session || !sharesTaste(peer)) return@launch
+                val (rev,rows) = com.music.bitchord.playback.LinkTaste.exchange(
+                    if (msg.phase=="merge") msg.rows else "")
+                if (sessions[from] !== session || !sharesTaste(peer)) return@launch
+                if (rev == msg.revision) {
+                    session.send(LinkTasteFrame("ok",rev))
+                    _tasteTimes.update { it + (from to System.currentTimeMillis()) }
+                } else session.send(LinkTasteFrame("snapshot",rev,rows))
+            }
+        }
+    }
+    fun forget(id: String) {
+        tastePrefs.edit().remove(id).apply()
+        _tasteTimes.update { it - id }''')
+edit(lan,'            is Ping -> sessions[from]?.send(Pong(message.at))','''            is LinkTasteFrame -> syncTaste(from, message)
+            is Ping -> sessions[from]?.send(Pong(message.at))''')
+edit(d/'ui/screens/ConnectSettings.kt',"    // The PC's addons",'''    var syncRadio by remember(device.id,device.pairedAt) { mutableStateOf(LanConnect.sharesTaste(device)) }
+    val syncTimes by LanConnect.tasteTimes.collectAsStateWithLifecycle()
+    val lastSync = syncTimes[device.id]
+    fun setRadio(on:Boolean) {
+        LanConnect.setSharesTaste(device,on)
+        syncRadio=on
+    }
+    SettingsRow(
+        icon = SfIcons.Wifi,
+        title = "추천 취향 동기화",
+        subtitle = when {
+            !syncRadio -> "이 PC와 청취 기록 요약 공유 · 최근 90일, 최대 512건"
+            lastSync==null -> "PC에서도 동기화를 켜세요 · 연결 대기 중"
+            else -> "마지막 동기화 " + java.text.DateFormat.getDateTimeInstance(3,3).format(java.util.Date(lastSync))
+        },
+        trailing = { IosSwitch(checked = syncRadio, onCheckedChange = { setRadio(it) }) },
+        onClick = { setRadio(!syncRadio) },
+    )
+    // The PC's addons''')
