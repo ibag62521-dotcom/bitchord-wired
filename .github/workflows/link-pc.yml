@@ -158,6 +158,74 @@ jobs:
            return label+'   '+result
            }catch{return label+'   연결 실패'}
           }
+          let davSession=null,davStatus="",davRunning=false;
+          function davFile(){return path.join(app.getPath("userData"),"link-radio-private.dat")}
+          function davConfig(){
+           if(!fs.existsSync(davFile()))return null;
+           return JSON.parse(safeStorage.decryptString(fs.readFileSync(davFile())));
+          }
+          async function davCommand(cmd,value){
+           const magic="BitChord-Link-2\n";
+           try{
+            if(cmd==="tasteInfo")return {enabled:fs.existsSync(davFile()),status:davStatus};
+            if(davRunning)return {error:"동기화 중입니다."};
+            if(cmd==="tasteDisable"){
+             davSession=null;fs.rmSync(davFile(),{force:true});davStatus="사용 안 함";return {enabled:false,status:davStatus};
+            }
+            if(cmd==="tasteSave"){
+             const {url,user,password}=value;
+             const u=new URL(url);
+             if(u.protocol!=="https:"||u.username||u.password||u.search||u.hash||!user.trim()||!password||user.includes(":"))return {error:"HTTPS 폴더 주소와 계정 정보를 확인하세요."};
+             davSession=null;
+             fs.writeFileSync(davFile()+".new",safeStorage.encryptString(JSON.stringify({url:u.href.replace(/\/+$/,""),user,password})));
+             fs.renameSync(davFile()+".new",davFile());
+             davStatus="연결 중";return {enabled:true,status:davStatus};
+            }
+            const conf=davConfig();
+            if(!conf)return {};
+            if(cmd!=="tastePull"&&cmd!=="tastePush")return {};
+            davRunning=true;
+            try{
+             const headers={"Authorization":"Basic "+Buffer.from(conf.user+":"+conf.password).toString("base64"),"Cache-Control":"no-cache"};
+             const url=conf.url+"/bitchord-link-taste-v2.txt";
+             const request=opts=>s.fetch(url,{...opts,headers,redirect:"error",credentials:"omit",cache:"no-store",signal:AbortSignal.timeout(15000)});
+             if(cmd==="tastePull"){
+              const response=await request({method:"GET"});
+              let rows="",etag=null;
+              if(response.status!==404){
+               if(response.status!==200)throw Error();
+               etag=response.headers.get("etag");
+               if(!etag?.startsWith('"')||!etag.endsWith('"'))throw Error();
+               const reader=response.body.getReader();
+               const parts=[];let length=0;
+               for(;;){
+                const {value,done}=await reader.read();
+                if(done)break;
+                length+=value.length;
+                if(length>65536){await reader.cancel();throw Error()}
+                parts.push(Buffer.from(value));
+               }
+               const body=Buffer.concat(parts).toString("utf8");
+               if(!body.startsWith(magic))throw Error();
+               rows=body.slice(magic.length);
+              }
+              const ticket=crypto.randomUUID();
+              davSession={ticket,etag,rows};
+              return {ticket,rows};
+             }
+             if(!davSession||value.ticket!==davSession.ticket||typeof value.rows!=="string"||value.rows.length>65500||!/^[0-9,\n-]*$/.test(value.rows))throw Error();
+             const {etag,rows}=davSession;davSession=null;
+             if(rows!==value.rows){
+              if(etag)headers["If-Match"]=etag;else headers["If-None-Match"]="*";
+              headers["Content-Type"]="text/plain; charset=utf-8";
+              const r=await request({method:"PUT",body:magic+value.rows});
+              if(![200,201,204].includes(r.status))throw Error();
+             }
+             davStatus="동기화 완료 · "+new Date().toLocaleTimeString();
+             return {status:davStatus};
+            }finally{davRunning=false}
+           }catch{davSession=null;davStatus="주소·권한·ETag 확인 필요 · 자동 재시도";return {error:davStatus}}
+          }
           async function init(main){
            win=main
            s=session.defaultSession
@@ -172,7 +240,8 @@ jobs:
            try{if(first) active=defaults;else await route(JSON.parse(safeStorage.decryptString(await fs.promises.readFile(file))),false)}
            catch{active=defaults;warning='설정 복원 실패 · 다시 적용할 때까지 연결 차단';await s.setProxy({mode:'fixed_servers',proxyRules:'http://127.0.0.1:1'})}
            ipcMain.handle('link',async(e,cmd,v)=>{
-           if(e.sender!==win?.webContents||e.senderFrame!==e.sender.mainFrame||!e.senderFrame.url.startsWith('app://bitchord/')||!['read','save','pick','test'].includes(cmd)||(cmd!=='read'&&busy))return {error:'잠시 후 다시 시도하세요.'}
+           if(e.sender!==win?.webContents||e.senderFrame!==e.sender.mainFrame||!e.senderFrame.url.startsWith('app://bitchord/')||!['read','save','pick','test','tasteSave','tasteDisable','tasteInfo','tastePush','tastePull'].includes(cmd)||(cmd!=='read'&&busy))return {error:'잠시 후 다시 시도하세요.'}
+           if(cmd.startsWith('taste'))return davCommand(cmd,v)
            if(cmd==='read')return state()
            busy=true
            try{
@@ -233,6 +302,25 @@ jobs:
           const heading=(value,first)=>h("h2",{className:first?ui.sectionHeaderFirst:ui.sectionHeader},value)
           const foot=text=>h("p",{className:ui.footer},text)
           const check=h("svg",{width:19,height:19,viewBox:"0 0 24 24",className:"text-key","aria-hidden":true},h("path",{d:"m5 12 4 4L20 5",fill:"none",stroke:"currentColor",strokeWidth:2.5,strokeLinecap:"round",strokeLinejoin:"round"}))
+          function CloudPanel(){
+           const [info,update]=React.useState({}),[url,U]=React.useState(""),[user,N]=React.useState(""),[password,P]=React.useState("");
+           React.useEffect(()=>{
+            let open=true;
+            const poll=()=>api.run("tasteInfo").then(v=>{if(open&&!v.error)update(v)}).catch(()=>{});
+            poll();const timer=setInterval(poll,5000);
+            return ()=>{open=false;clearInterval(timer)};
+           },[]);
+           const go=async()=>{
+            const r=await api.run(info.enabled?"tasteDisable":"tasteSave",{url,user,password}).catch(()=>({error:"저장 실패"}));
+            if(r.error){update({...info,status:r.error});return}
+            P("");update(r);window.dispatchEvent(new Event("link-dav-now"));
+           };
+           const input=(label,type,value,set)=>h("label",{className:ui.controlRow},label,h("input",{className:ui.input,style:{maxWidth:"65%"},autoComplete:"off",type,value,onChange:e=>set(e.target.value)}));
+           return h(React.Fragment,null,heading("추천 취향 동기화"),
+           foot("YouTube Music 계정의 최근 재생과 보관함은 자동 반영됩니다. 상세 기록은 선택한 비공개 WebDAV 폴더에 최대 512건 저장합니다."),
+           card(!info.enabled&&input("HTTPS 폴더","url",url,U),!info.enabled&&input("사용자 이름","text",user,N),!info.enabled&&input("앱 비밀번호","password",password,P),
+           h("div",{className:ui.controlRow},line("WebDAV",info.status||"사용 안 함"),h("button",{className:ui.secondaryButton,onClick:go},info.enabled?"연결 해제":"저장 및 연결"))));
+          }
           export default function NetworkPage(){
            const [draft,set]=React.useState(initial),[active,save]=React.useState(null),[busy,wait]=React.useState("read"),[note,show]=React.useState(""),[test,result]=React.useState(""),[warn,alert]=React.useState("")
            const dirty=React.useRef(false)
@@ -286,7 +374,7 @@ jobs:
              heading("현재 적용된 연결"),
              card(h("div",{className:ui.row},line(warn?"연결 확인 필요":modes[active?.mode]||"불러오는 중…",warn||desc),h("button",{id:"net-test",className:ui.secondaryButton,disabled:locked,onClick:()=>action("test")},busy==="test"?"테스트 중…":"연결 테스트")),
               ...test.split("\n").filter(Boolean).map((v,i)=>{const [k,x]=v.split(/\s{3,}/);return h("div",{key:i,className:ui.row},k,h("span",{className:ui.value},x))})),
-             foot("Google 로그인과 YouTube Music 접속을 확인하고 Cloudflare에서 1 MB를 받아 속도를 측정합니다.")))
+             foot("Google 로그인과 YouTube Music 접속을 확인하고 Cloudflare에서 1 MB를 받아 속도를 측정합니다."),h(CloudPanel)))
           }
           END_SOURCE
           cat >'render.cjs' <<'END_SOURCE'
@@ -343,10 +431,12 @@ jobs:
           change('player-D_NkNnWb.js',[
            ['b=1-b,K.setState(e=>({queue:t.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:t.queue'],
            ['b=1-b,K.setState(e=>({queue:r.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:r.queue'],
+           ['{candidates:l,seedIsVideo:u}=await o(n.videoId),d=t()', 'linkUser=linkAccount(),{candidates:l,seedIsVideo:u}=await o(n.videoId),linkPrefs=await linkUser,d=t()'],
+           ['{candidates:t,seedIsVideo:n}=await e(f.videoId),i=K.getState()', 'linkUser=linkAccount(),{candidates:t,seedIsVideo:n}=await e(f.videoId),linkPrefs=await linkUser,i=K.getState()'],
            ['function tn(){','function tn(){linkObserve(true);'],
            ['if(t)return t.next();wt(!1)','if(t)return t.next();linkObserve(false);wt(!1)'],
-           ['s(d.queue.map(e=>e.track),l,Pt,u&&!F())','linkRank(s(d.queue.map(e=>e.track),l,Pt+24,u&&!F()),n,Pt)'],
-           ['s(i.queue.map(e=>e.track),t,l,n&&!F())','linkRank(s(i.queue.map(e=>e.track),t,l+24,n&&!F()),f,l)']
+           ['s(d.queue.map(e=>e.track),l,Pt,u&&!F())','linkRank(s(d.queue.map(e=>e.track),l,Pt+24,u&&!F()),n,Pt,linkPrefs)'],
+           ['s(i.queue.map(e=>e.track),t,l,n&&!F())','linkRank(s(i.queue.map(e=>e.track),t,l+24,n&&!F()),f,l,linkPrefs)']
           ])
           fs.appendFileSync(path.join(base,"assets","player-D_NkNnWb.js"),String.raw`
           const linkDay=86400000,linkStore="link.solo.radio.v2";
@@ -422,7 +512,49 @@ jobs:
             localStorage.setItem(linkStore,JSON.stringify(linkSignals.filter(e=>Date.now()-e.at<=90*linkDay)));
            }catch{}
           }
-          function linkRank(pool,seed,limit){
+          // Use the same active identity and library readers as Recently Played.
+          // Never write a synthetic play or infer completion from an account row.
+          let linkProfile=null,linkLoading=null;
+          async function linkAccount(){
+           try{
+            if(L?.inParty())return null;
+            const auth=(await import("./innertube-qfh5yKKl.js")).u;
+            const current=()=>auth()?.signedIn?auth()?.active?.id:null;
+            const id=current();
+            if(!id){linkProfile=null;return null}
+            const old=linkProfile?.id===id?linkProfile:null;
+            if(!old||Date.now()-old.at>120000){
+             if(linkLoading?.id!==id){
+              const task={id};
+              linkLoading=task;
+              task.promise=(async()=>{
+               const fetchLibrary=(await import("./api-CrcmgJgC.js")).f;
+               const read=k=>fetchLibrary(k).then(page=>page.data.tracks.slice(0,100)).catch(()=>null);
+               const [recent,saved]=await Promise.all([read("recent"),read("songs")]);
+               if(current()===id&&(recent||saved))linkProfile={id,at:Date.now(),recent:recent||[],saved:saved||[]};
+              })().catch(()=>{}).finally(()=>{if(linkLoading===task)linkLoading=null});
+             }
+             if(!old)await Promise.race([linkLoading.promise,new Promise(resolve=>setTimeout(resolve,450))]);
+            }
+            return current()===id&&linkProfile?.id===id&&Date.now()-linkProfile.at<900000?linkProfile:null;
+           }catch{return null}
+          }
+          async function linkDav(){
+           const api=window.bitNetwork;
+           if(!api)return;
+           try{
+            const result=await api.run("tastePull");
+            if(!result?.ticket)return;
+            const merged=linkExchange(result.rows);
+            await api.run("tastePush",{ticket:result.ticket,rows:merged.rows});
+           }catch{}
+          }
+          if(typeof window!=="undefined"){
+           window.addEventListener("link-dav-now",linkDav);
+           setTimeout(linkDav,5500);
+           setInterval(linkDav,60000);
+          }
+          function linkRank(pool,seed,limit,profile=null){
            if(L?.inParty())return pool.slice(0,limit);
            const now=Date.now(),h=new Date().getHours(),base=linkKey(linkArtist(seed)),style=linkGenre(seed);
            const artists=new Map(),genres=new Map(),plays=new Map(),seen=new Map(),sound=new Map(),links=new Map(),count=new Map();
@@ -440,6 +572,20 @@ jobs:
             const prior=history[i+1];
             if(prior&&base&&prior.artist===base&&prior.like>0&&e.like>0&&e.at>=prior.at&&e.at-prior.at<=1800000)add(links,e.artist,1.5);
            });
+           const recentIds=new Map(),savedIds=new Set();
+           function accountSignal(t,w){
+            const a=linkKey(linkArtist(t)),g=linkGenre(t);
+            if(a)add(artists,a,w);
+            if(g)add(genres,g,w*0.5);
+           }
+           profile?.recent?.slice(0,100).forEach((t,i)=>{
+            const id=linkKey(t.videoId);
+            if(!recentIds.has(id)){recentIds.set(id,i);accountSignal(t,0.85/(1+i/16))}
+           });
+           profile?.saved?.slice(0,100).forEach((t,i)=>{
+            const id=linkKey(t.videoId);
+            if(!savedIds.has(id)){savedIds.add(id);accountSignal(t,1.3/(1+i/45))}
+           });
            const ref=seen.get(linkKey(seed.videoId))||sound.get(base);
            const pending=pool.map((t,i)=>{
             const a=linkKey(linkArtist(t)),id=linkKey(t.videoId),last=seen.get(id),g=linkGenre(t),f=last||sound.get(a);
@@ -450,7 +596,8 @@ jobs:
              if(ref.energy*f.energy>0)sim+=0.8-Math.min(1.4,Math.abs(Math.log(ref.energy/f.energy)));
             }
             const penalty=last?(last.like<0?18:7)/(1+(now-last.at)/21600000):0;
-            const score=-i*0.82+Math.max(-2,Math.min(6.5,(artists.get(a)||0)*2.3))+Math.max(-1,Math.min(2,genres.get(g)||0))+(g&&g===style?2:0)+Math.min(3,links.get(a)||0)+Math.min(2,Math.floor((plays.get(id)||0)/2))+sim-penalty;
+            const account=(savedIds.has(id)?1.5:0)-(!last&&recentIds.has(id)?5/(1+recentIds.get(id)/5):0);
+            const score=account-i*0.82+Math.max(-2,Math.min(6.5,(artists.get(a)||0)*2.3))+Math.max(-1,Math.min(2,genres.get(g)||0))+(g&&g===style?2:0)+Math.min(3,links.get(a)||0)+Math.min(2,Math.floor((plays.get(id)||0)/2))+sim-penalty;
             return {t,a,score,fresh:!last&&a&&!artists.has(a)};
            });
            const out=[];let previous=base;
@@ -583,7 +730,7 @@ jobs:
           Unicode true
           RequestExecutionLevel user
           Name "BitChord Link"
-          OutFile "BitChord-Link-1.11.0-RadioSync-win-x64.exe"
+          OutFile "BitChord-Link-1.11.0-AccountRadio-win-x64.exe"
           InstallDir "$LOCALAPPDATA\Programs\BitChord-Link"
           SetCompressor /FINAL zlib
           ShowInstDetails show
@@ -598,7 +745,7 @@ jobs:
            CreateShortcut "$SMPROGRAMS\BitChord Link.lnk" "$INSTDIR\BitChord Link.exe"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayName" "BitChord Link"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0.3"
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0.4"
           SectionEnd
           Section "Uninstall"
            Delete "$DESKTOP\BitChord Link.lnk"
