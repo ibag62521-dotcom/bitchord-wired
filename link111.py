@@ -699,3 +699,71 @@ class LoginRouteTest {
     }
 }
 ''')
+
+# Session-only radio feedback. Keep upstream recording, video and artist rules.
+radio=d/'playback/Autoplay.kt'
+service=d/'playback/PlaybackService.kt'
+edit(service,'''            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                invalidateQueueUndo()''','''            if (!ListenTogether.state.value.inParty &&
+                oldPosition.mediaItemIndex != newPosition.mediaItemIndex) {
+                val finished = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+                val skipped = reason == Player.DISCONTINUITY_REASON_SEEK &&
+                    newPosition.mediaItemIndex == oldPosition.mediaItemIndex + 1 &&
+                    oldPosition.positionMs in 1000L..14999L && exoPlayer.playWhenReady
+                if (finished || skipped) oldPosition.mediaItem?.let {
+                    LinkTaste.observe(it.toSong(), finished)
+                }
+            }
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                invalidateQueueUndo()''')
+edit(radio,'val extra = QueueBuilder.extend(existing, related, limit, preferVideos = videos)',
+'''val shared = ListenTogether.state.value.inParty
+    val pool = QueueBuilder.extend(existing, related, if (shared) limit else limit + 24, preferVideos = videos)
+    val extra = if (shared) pool else LinkTaste.rank(pool, seedSong, limit)''')
+with radio.open('a') as file:
+ file.write('''
+
+// A single skip may be contextual. Penalize the recording, never the artist.
+internal object LinkTaste {
+    private data class Signal(val id: String, val artist: String, val finished: Boolean)
+    private val signals = mutableListOf<Signal>()
+    private fun artist(s: Song) = s.artist.substringBefore(", ").trim().lowercase()
+
+    @Synchronized fun observe(song: Song, finished: Boolean) {
+        if (song.videoId.isBlank()) return
+        signals.add(Signal(song.videoId, artist(song), finished))
+        if (signals.size > 60) signals.removeAt(0)
+    }
+
+    fun rank(pool: List<Song>, seed: Song, limit: Int): List<Song> {
+        val history = synchronized(this) { signals.toList().asReversed() }
+        val affinity = mutableMapOf<String, Double>()
+        val seen = mutableMapOf<String, Double>()
+        history.forEachIndexed { age, event ->
+            val weight = 1.0 / (1 + age / 12.0)
+            if (event.finished && event.artist.isNotBlank())
+                affinity[event.artist] = (affinity[event.artist] ?: 0.0) + weight
+            if (event.id !in seen) seen[event.id] = weight * (if (event.finished) 5 else 12)
+        }
+        val pending = pool.mapIndexed { i, song ->
+            val key = artist(song)
+            val score = -i.toDouble() + minOf(6.0, 3.0 * (affinity[key] ?: 0.0)) -
+                (seen[song.videoId] ?: 0.0)
+            Triple(song, key, score)
+        }.toMutableList()
+        val result = mutableListOf<Song>()
+        var last = artist(seed)
+        val counts = mutableMapOf<String, Int>()
+        while (result.size < limit && pending.isNotEmpty()) {
+            val pick = pending.maxByOrNull { (_, key, score) ->
+                score - (if (key.isNotEmpty() && key == last) 4 else 0) - 2 * (counts[key] ?: 0)
+            } ?: break
+            pending.remove(pick)
+            result.add(pick.first)
+            last = pick.second
+            if (last.isNotEmpty()) counts[last] = (counts[last] ?: 0) + 1
+        }
+        return result
+    }
+}
+''')
