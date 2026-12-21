@@ -311,6 +311,35 @@ jobs:
            ['{path:`/settings/desktop`,','{path:"/settings/network",load:()=>import("./NetworkPage.js"),skeleton:(0,z.jsx)(Da,{})},{path:`/settings/desktop`,'],
            ['(0,aa.createRoot)(document.getElementById(`root`))','window.bitNetwork?.onOpen(()=>{if(location.pathname!=="/settings/network")Jx.navigate("/settings/network")});(0,aa.createRoot)(document.getElementById(`root`))']
           ])
+          change('ConnectSettingsPage-B_7wRGgD.js',[
+           ['onClick:()=>void v(e.id)','onClick:()=>{linkForget(e.id);v(e.id)}'],
+           ['t.length>0&&(0,C.jsxs)','(0,C.jsx)(LinkTasteSwitch,{id:e.id},e.id),t.length>0&&(0,C.jsxs)']
+          ])
+          fs.appendFileSync(path.join(base,"assets","ConnectSettingsPage-B_7wRGgD.js"),String.raw`
+          function linkForget(id){
+           localStorage.removeItem("link.sync."+id);
+           localStorage.removeItem("link.synced."+id);
+          }
+          function LinkTasteSwitch({id}){
+           const key="link.sync."+id;
+           const [on,setOn]=S.useState(()=>localStorage.getItem(key)==="1");
+           const [time,setTime]=S.useState(()=>Number(localStorage.getItem("link.synced."+id)));
+           S.useEffect(()=>{
+            const update=()=>setTime(Number(localStorage.getItem("link.synced."+id)));
+            window.addEventListener("link-sync-status",update);
+            return ()=>window.removeEventListener("link-sync-status",update);
+           },[id]);
+           return (0,C.jsxs)("label",{className:y.controlRow,children:[
+            (0,C.jsxs)("span",{className:y.rowText,children:["추천 취향 동기화",
+             (0,C.jsx)("span",{className:y.rowDetail,children:!on?"이 휴대폰과 청취 기록 요약 공유 · 최근 90일, 최대 512건":time?"마지막 동기화 "+new Date(time).toLocaleString():"휴대폰에서도 동기화를 켜세요 · 연결 대기 중"})]}),
+            (0,C.jsx)("input",{type:"checkbox",className:y.switch,checked:on,onChange:event=>{
+             const value=event.target.checked;
+             if(value)localStorage.setItem(key,"1");else linkForget(id);
+             setTime(0);setOn(value);
+             window.dispatchEvent(new Event("link-sync-now"));
+            }})]});
+          }
+          `)
           change('player-D_NkNnWb.js',[
            ['b=1-b,K.setState(e=>({queue:t.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:t.queue'],
            ['b=1-b,K.setState(e=>({queue:r.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:r.queue'],
@@ -321,9 +350,9 @@ jobs:
           ])
           fs.appendFileSync(path.join(base,"assets","player-D_NkNnWb.js"),String.raw`
           const linkDay=86400000,linkStore="link.solo.radio.v2";
-          function linkArtist(track){return track?.artists?.[0]?.name?.trim().toLowerCase()||""}
+          function linkArtist(track){return track?.artists?.[0]?.name?.split(", ")[0]?.trim().toLowerCase()||""}
           function linkKey(s){
-           let h=0;for(const ch of s||"")h=(Math.imul(31,h)+ch.codePointAt(0))|0;
+           let h=0;for(let i=0;i<(s?.length||0);i++)h=(Math.imul(31,h)+s.charCodeAt(i))|0;
            return h;
           }
           function linkGenre(t){
@@ -347,7 +376,7 @@ jobs:
             for(let i=lag;i<n;i++)dot+=flux[i]*flux[i-lag];
             if(dot/norm>best){best=dot/norm;bpm=Math.round(3000/lag)}
            }
-           return {bpm,color:Math.min(200,Math.max(1,Math.floor(100*Math.sqrt(w.diff/w.power)))),energy:Math.max(1,Math.floor(100*Math.sqrt(w.power/n)))};
+           return {bpm,color:Math.min(200,Math.max(1,Math.floor(100*Math.sqrt(w.diff/w.power)))),energy:Math.min(999,Math.max(1,Math.floor(100*Math.sqrt(w.power/n))))};
           }
           function linkTick(){
            let delay=500;
@@ -433,6 +462,66 @@ jobs:
            }
            return out;
           }
+          // Reuse the existing paired Connect channel. Poll a revision, exchange rows only
+          // on change. Independent per-device consent on both ends.
+          const linkFields=["at","hour","id","artist","genre","like","bpm","color","energy"];
+          function linkExchange(rows){
+           if(typeof rows!=="string"||rows.length>65536)throw Error("radio payload");
+           const now=Date.now(),lines=rows?rows.split("\n"):[];
+           if(lines.length>512)throw Error("radio depth");
+           const unique=new Map();
+           for(const entry of linkSignals){
+            if(entry.at>=now-90*linkDay&&entry.at<=now+300000)unique.set(linkFields.map(k=>entry[k]).join(","),entry);
+           }
+           for(const line of lines){
+            if(line.length>120)throw Error("radio row");
+            const cells=line.split(",").map(Number);
+            if(cells.length!==9||!cells.every(Number.isSafeInteger)||cells.join(",")!==line)throw Error("radio schema");
+            const [at,hour,id,artist,genre,like,bpm,color,energy]=cells;
+            if(at<1||at>now+300000||hour<0||hour>23||[id,artist,genre].some(v=>v<-2147483648||v>2147483647)||like< -5||like>4||bpm<0||bpm>240||color<0||color>200||energy<0||energy>999)throw Error("radio range");
+            if(at>=now-90*linkDay)unique.set(line,{at,hour,id,artist,genre,like,bpm,color,energy});
+           }
+           const sorted=[...unique].sort(([a,x],[b,y])=>y.at-x.at||(a<b?-1:a>b?1:0)).slice(0,512);
+           const payload=sorted.map(v=>v[0]).join("\n");
+           if(lines.length||sorted.length!==linkSignals.length){
+            linkSignals.splice(0,linkSignals.length,...sorted.map(v=>v[1]));
+            localStorage.setItem(linkStore,JSON.stringify(linkSignals));
+           }
+           return {revision:String(linkKey(payload)),rows:payload};
+          }
+          function linkConnect(api){
+           const consent=id=>localStorage.getItem("link.sync."+id)==="1";
+           async function check(){
+            try{
+             const state=await api.snapshot();
+             if(!state?.enabled)return;
+             for(const d of state.devices){
+              if(!d.paired||!d.connected||!consent(d.id))continue;
+              await api.send(d.id,{t:"linkTasteV2",phase:"probe",revision:linkExchange("").revision});
+             }
+            }catch{}
+           }
+           api.onEvent(async e=>{
+            if(e.kind!=="message"||e.message?.t!=="linkTasteV2")return;
+            try{
+             const {from:id,message:m}=e;
+             if(!consent(id))return;
+             const state=await api.snapshot();
+             if(!state?.enabled||!state.devices.some(d=>d.id===id&&d.paired&&d.connected)||!consent(id))return;
+             if(m.phase==="snapshot"){
+              const merged=linkExchange(m.rows);
+              await api.send(id,{t:"linkTasteV2",phase:"merge",...merged});
+             }else if(m.phase==="ok"&&m.revision===linkExchange("").revision){
+              localStorage.setItem("link.synced."+id,String(Date.now()));
+              window.dispatchEvent(new Event("link-sync-status"));
+             }
+            }catch{}
+           });
+           window.addEventListener("link-sync-now",check);
+           setInterval(check,15000);
+           setTimeout(check,1800);
+          }
+          if(typeof window!=="undefined"&&window.bitchordDesktop?.connect)linkConnect(window.bitchordDesktop.connect);
           `)
           END_SOURCE
           cat >'ui-test.cjs' <<'END_SOURCE'
@@ -494,7 +583,7 @@ jobs:
           Unicode true
           RequestExecutionLevel user
           Name "BitChord Link"
-          OutFile "BitChord-Link-1.11.0-Radio2-win-x64.exe"
+          OutFile "BitChord-Link-1.11.0-RadioSync-win-x64.exe"
           InstallDir "$LOCALAPPDATA\Programs\BitChord-Link"
           SetCompressor /FINAL zlib
           ShowInstDetails show
@@ -509,7 +598,7 @@ jobs:
            CreateShortcut "$SMPROGRAMS\BitChord Link.lnk" "$INSTDIR\BitChord Link.exe"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayName" "BitChord Link"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0.2"
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0.3"
           SectionEnd
           Section "Uninstall"
            Delete "$DESKTOP\BitChord Link.lnk"
