@@ -311,6 +311,53 @@ jobs:
            ['{path:`/settings/desktop`,','{path:"/settings/network",load:()=>import("./NetworkPage.js"),skeleton:(0,z.jsx)(Da,{})},{path:`/settings/desktop`,'],
            ['(0,aa.createRoot)(document.getElementById(`root`))','window.bitNetwork?.onOpen(()=>{if(location.pathname!=="/settings/network")Jx.navigate("/settings/network")});(0,aa.createRoot)(document.getElementById(`root`))']
           ])
+          change('player-D_NkNnWb.js',[
+           ['function tn(){','function tn(){linkObserve(true);'],
+           ['if(t)return t.next();wt(!1)','if(t)return t.next();linkObserve(false);wt(!1)'],
+           ['s(d.queue.map(e=>e.track),l,Pt,u&&!F())','linkRank(s(d.queue.map(e=>e.track),l,Pt+24,u&&!F()),n,Pt)'],
+           ['s(i.queue.map(e=>e.track),t,l,n&&!F())','linkRank(s(i.queue.map(e=>e.track),t,l+24,n&&!F()),f,l)']
+          ])
+          fs.appendFileSync(path.join(base,"assets","player-D_NkNnWb.js"),String.raw`
+          const linkSignals=[];
+          function linkArtist(track){
+           return track?.artists?.[0]?.name?.trim().toLowerCase()||"";
+          }
+          function linkObserve(finished){
+           if(L?.inParty())return;
+           const {nowPlaying:track,status}=K.getState();
+           if(!track?.videoId)return;
+           if(!finished){
+            const pos=y?.[b]?.engine?.currentTimeSec();
+            if(status!=="playing"||!(pos>=1&&pos<15))return;
+           }
+           linkSignals.unshift({id:track.videoId,key:linkArtist(track),finished});
+           if(linkSignals.length>60)linkSignals.pop();
+          }
+          function linkRank(pool,seed,limit){
+           if(L?.inParty())return pool.slice(0,limit);
+           const affinity=new Map(),seen=new Map(),counts=new Map();
+           linkSignals.forEach(({id,key,finished},age)=>{
+            const weight=1/(1+age/12);
+            if(finished&&key)affinity.set(key,(affinity.get(key)||0)+weight);
+            if(!seen.has(id))seen.set(id,weight*(finished?5:12));
+           });
+           let last=linkArtist(seed);
+           const pending=pool.map((track,i)=>{
+            const key=linkArtist(track);
+            return {track,key,score:-i+Math.min(6,3*(affinity.get(key)||0))-(seen.get(track.videoId)||0)};
+           });
+           const result=[];
+           while(result.length<limit&&pending.length){
+            const value=({key,score})=>score-(key&&key===last?4:0)-2*(counts.get(key)||0);
+            const best=pending.reduce((a,b)=>value(a)>=value(b)?a:b);
+            pending.splice(pending.indexOf(best),1);
+            result.push(best.track);
+            last=best.key;
+            if(last)counts.set(last,(counts.get(last)||0)+1);
+           }
+           return result;
+          }
+          `)
           END_SOURCE
           cat >'ui-test.cjs' <<'END_SOURCE'
 
