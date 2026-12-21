@@ -312,50 +312,126 @@ jobs:
            ['(0,aa.createRoot)(document.getElementById(`root`))','window.bitNetwork?.onOpen(()=>{if(location.pathname!=="/settings/network")Jx.navigate("/settings/network")});(0,aa.createRoot)(document.getElementById(`root`))']
           ])
           change('player-D_NkNnWb.js',[
+           ['b=1-b,K.setState(e=>({queue:t.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:t.queue'],
+           ['b=1-b,K.setState(e=>({queue:r.queue','linkObserve(true),b=1-b,K.setState(e=>({queue:r.queue'],
            ['function tn(){','function tn(){linkObserve(true);'],
            ['if(t)return t.next();wt(!1)','if(t)return t.next();linkObserve(false);wt(!1)'],
            ['s(d.queue.map(e=>e.track),l,Pt,u&&!F())','linkRank(s(d.queue.map(e=>e.track),l,Pt+24,u&&!F()),n,Pt)'],
            ['s(i.queue.map(e=>e.track),t,l,n&&!F())','linkRank(s(i.queue.map(e=>e.track),t,l+24,n&&!F()),f,l)']
           ])
           fs.appendFileSync(path.join(base,"assets","player-D_NkNnWb.js"),String.raw`
-          const linkSignals=[];
-          function linkArtist(track){
-           return track?.artists?.[0]?.name?.trim().toLowerCase()||"";
+          const linkDay=86400000,linkStore="link.solo.radio.v2";
+          function linkArtist(track){return track?.artists?.[0]?.name?.trim().toLowerCase()||""}
+          function linkKey(s){
+           let h=0;for(const ch of s||"")h=(Math.imul(31,h)+ch.codePointAt(0))|0;
+           return h;
           }
-          function linkObserve(finished){
-           if(L?.inParty())return;
-           const {nowPlaying:track,status}=K.getState();
-           if(!track?.videoId)return;
-           if(!finished){
-            const pos=y?.[b]?.engine?.currentTimeSec();
-            if(status!=="playing"||!(pos>=1&&pos<15))return;
+          function linkGenre(t){
+           const name=(t.title+" "+(t.album?.name||"")).toLowerCase();
+           return linkKey(["lo-fi","lofi","jazz","metal","rock","hip hop","house","edm","classical","ballad","acoustic","piano","ambient","r&b","k-pop","j-pop","rap","techno","발라드","힙합","재즈","クラシック"].find(v=>name.includes(v))?.replace("-",""));
+          }
+          function linkLoad(){
+           try{return JSON.parse(localStorage.getItem(linkStore)||"[]").slice(0,512).filter(e=>e&&[e.at,e.hour,e.id,e.artist,e.genre,e.like,e.bpm,e.color,e.energy].every(Number.isFinite)&&Date.now()>=e.at&&Date.now()-e.at<=90*linkDay)}
+           catch{return []}
+          }
+          const linkSignals=linkLoad(),linkMeters=new WeakMap();
+          let linkWindow=null;
+          function linkFeatures(w){
+           const n=w.env.length;
+           if(n<150||!(w.power>0.001))return {bpm:0,color:0,energy:0};
+           const flux=w.env.map((v,i)=>i?Math.max(0,v-w.env[i-1]):0);
+           const norm=flux.reduce((s,v)=>s+v*v,0);
+           let best=0.2,bpm=0;
+           if(n>=400&&norm>1e-8)for(let lag=16;lag<=46;lag++){
+            let dot=0;
+            for(let i=lag;i<n;i++)dot+=flux[i]*flux[i-lag];
+            if(dot/norm>best){best=dot/norm;bpm=Math.round(3000/lag)}
            }
-           linkSignals.unshift({id:track.videoId,key:linkArtist(track),finished});
-           if(linkSignals.length>60)linkSignals.pop();
+           return {bpm,color:Math.min(200,Math.max(1,Math.floor(100*Math.sqrt(w.diff/w.power)))),energy:Math.max(1,Math.floor(100*Math.sqrt(w.power/n)))};
+          }
+          function linkTick(){
+           let delay=500;
+           try{
+            const {nowPlaying:t,status}=K.getState();
+            if(!t?.videoId||L?.inParty()){linkWindow=null;return}
+            const now=performance.now();
+            if(linkWindow?.id!==t.videoId)linkWindow={id:t.videoId,heard:0,time:now,env:[],power:0,diff:0};
+            const w=linkWindow,dt=now-w.time;w.time=now;
+            const deck=k?.decks?.[b];
+            if(status!=="playing"||y?.[b]?.engine?.isPaused())return;
+            w.heard+=Math.min(dt,1000)/1000;
+            if(!deck||w.heard>31||w.env.length>=1500||k.ctx.state!=="running")return;
+            let meter=linkMeters.get(deck);
+            if(!meter){
+             const node=k.ctx.createAnalyser();node.fftSize=1024;
+             deck.gain.connect(node);
+             meter={node,buf:new Float32Array(1024)};
+             linkMeters.set(deck,meter);
+            }
+            const {node,buf}=meter;
+            node.getFloatTimeDomainData(buf);
+            let p=0,d=0;
+            for(let i=1;i<buf.length;i++){p+=buf[i]*buf[i];d+=(buf[i]-buf[i-1])**2}
+            if(Number.isFinite(p+d)){
+             w.power+=p/buf.length;w.diff+=d/buf.length;
+             const bin=Math.floor(w.heard*50);
+             if(bin<1500){while(w.env.length<bin)w.env.push(0);w.env[bin]=Math.sqrt(p/buf.length)}
+            }
+            delay=20;
+           }catch{}finally{setTimeout(linkTick,delay)}
+          }
+          if(typeof window!=="undefined")setTimeout(linkTick,500);
+          function linkObserve(finished){
+           try{
+            const {nowPlaying:t,status}=K.getState(),w=linkWindow;
+            linkWindow=null;
+            if(L?.inParty()||!t?.videoId||w?.id!==t.videoId||w.heard<1||(!finished&&status!=="playing"))return;
+            const ratio=t.durationSec>0?w.heard/t.durationSec:0;
+            const like=(finished&&(!t.durationSec||ratio>=0.60))||ratio>=0.90?4:w.heard<15?-5:ratio>=0.65?2:w.heard<35?-2:0;
+            linkSignals.unshift({at:Date.now(),hour:new Date().getHours(),id:linkKey(t.videoId),artist:linkKey(linkArtist(t)),genre:linkGenre(t),like,...linkFeatures(w)});
+            if(linkSignals.length>512)linkSignals.length=512;
+            localStorage.setItem(linkStore,JSON.stringify(linkSignals.filter(e=>Date.now()-e.at<=90*linkDay)));
+           }catch{}
           }
           function linkRank(pool,seed,limit){
            if(L?.inParty())return pool.slice(0,limit);
-           const affinity=new Map(),seen=new Map(),counts=new Map();
-           linkSignals.forEach(({id,key,finished},age)=>{
-            const weight=1/(1+age/12);
-            if(finished&&key)affinity.set(key,(affinity.get(key)||0)+weight);
-            if(!seen.has(id))seen.set(id,weight*(finished?5:12));
+           const now=Date.now(),h=new Date().getHours(),base=linkKey(linkArtist(seed)),style=linkGenre(seed);
+           const artists=new Map(),genres=new Map(),plays=new Map(),seen=new Map(),sound=new Map(),links=new Map(),count=new Map();
+           const add=(m,k,v)=>m.set(k,(m.get(k)||0)+v);
+           const history=linkSignals.filter(e=>now>=e.at&&now-e.at<=90*linkDay);
+           history.forEach((e,i)=>{
+            if(!seen.has(e.id))seen.set(e.id,e);
+            if(e.like>0)add(plays,e.id,1);
+            if((e.color||e.bpm)&&!sound.has(e.artist))sound.set(e.artist,e);
+            const age=(now-e.at)/linkDay,delta=Math.abs(h-e.hour);
+            const weight=0.24/(1+age/21)+(i<24&&age<0.125?1/(1+i/6):0)+(Math.min(delta,24-delta)<=2?0.36/(1+age/14):0);
+            const benefit=Math.max(-0.22,e.like/4)*weight;
+            if(e.artist)add(artists,e.artist,benefit);
+            if(e.genre)add(genres,e.genre,benefit);
+            const prior=history[i+1];
+            if(prior&&base&&prior.artist===base&&prior.like>0&&e.like>0&&e.at>=prior.at&&e.at-prior.at<=1800000)add(links,e.artist,1.5);
            });
-           let last=linkArtist(seed);
-           const pending=pool.map((track,i)=>{
-            const key=linkArtist(track);
-            return {track,key,score:-i+Math.min(6,3*(affinity.get(key)||0))-(seen.get(track.videoId)||0)};
+           const ref=seen.get(linkKey(seed.videoId))||sound.get(base);
+           const pending=pool.map((t,i)=>{
+            const a=linkKey(linkArtist(t)),id=linkKey(t.videoId),last=seen.get(id),g=linkGenre(t),f=last||sound.get(a);
+            let sim=0;
+            if(ref&&f){
+             if(ref.bpm*f.bpm>0)sim+=1.6-Math.min(50,Math.abs(ref.bpm-f.bpm))*0.05;
+             if(ref.color*f.color>0)sim+=1-Math.min(1.7,Math.abs(ref.color-f.color)/20);
+             if(ref.energy*f.energy>0)sim+=0.8-Math.min(1.4,Math.abs(Math.log(ref.energy/f.energy)));
+            }
+            const penalty=last?(last.like<0?18:7)/(1+(now-last.at)/21600000):0;
+            const score=-i*0.82+Math.max(-2,Math.min(6.5,(artists.get(a)||0)*2.3))+Math.max(-1,Math.min(2,genres.get(g)||0))+(g&&g===style?2:0)+Math.min(3,links.get(a)||0)+Math.min(2,Math.floor((plays.get(id)||0)/2))+sim-penalty;
+            return {t,a,score,fresh:!last&&a&&!artists.has(a)};
            });
-           const result=[];
-           while(result.length<limit&&pending.length){
-            const value=({key,score})=>score-(key&&key===last?4:0)-2*(counts.get(key)||0);
-            const best=pending.reduce((a,b)=>value(a)>=value(b)?a:b);
-            pending.splice(pending.indexOf(best),1);
-            result.push(best.track);
-            last=best.key;
-            if(last)counts.set(last,(counts.get(last)||0)+1);
+           const out=[];let previous=base;
+           while(out.length<limit&&pending.length){
+            const value=({a,score,fresh})=>score-6.5*(count.get(a)||0)-(a&&a===previous?6:0)+(fresh&&!count.has(a)&&out.length%5===3?4:0);
+            const pick=pending.reduce((a,b)=>value(a)>=value(b)?a:b);
+            pending.splice(pending.indexOf(pick),1);out.push(pick.t);previous=pick.a;
+            if(previous)add(count,previous,1);
            }
-           return result;
+           return out;
           }
           `)
           END_SOURCE
@@ -418,7 +494,7 @@ jobs:
           Unicode true
           RequestExecutionLevel user
           Name "BitChord Link"
-          OutFile "BitChord-Link-1.11.0-win-x64.exe"
+          OutFile "BitChord-Link-1.11.0-Radio2-win-x64.exe"
           InstallDir "$LOCALAPPDATA\Programs\BitChord-Link"
           SetCompressor /FINAL zlib
           ShowInstDetails show
@@ -433,7 +509,7 @@ jobs:
            CreateShortcut "$SMPROGRAMS\BitChord Link.lnk" "$INSTDIR\BitChord Link.exe"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayName" "BitChord Link"
            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0"
+           WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BitChordLink" "DisplayVersion" "1.11.0.2"
           SectionEnd
           Section "Uninstall"
            Delete "$DESKTOP\BitChord Link.lnk"
