@@ -739,7 +739,7 @@ edit(d/'playback/audio/PrecisionAudioSink.kt','if (decodedFrames <= 0) break',''
 edit(radio,'val extra = QueueBuilder.extend(existing, related, limit, preferVideos = videos)',
 '''val shared = ListenTogether.state.value.inParty
     val pool = QueueBuilder.extend(existing, related, if (shared) limit else limit + 24, preferVideos = videos)
-    val extra = if (shared) pool else LinkTaste.rank(pool, seedSong, limit)''')
+    val extra = if (shared) pool else LinkAccount.rank(pool, seedSong, limit)''')
 (d/'playback/LinkTaste.kt').write_text(r'''package com.music.bitchord.playback
 
 import com.music.bitchord.data.model.Song
@@ -876,7 +876,7 @@ internal object LinkTaste {
         val payload=merged.joinToString("\n") { it.encode() }
         return payload.hashCode().toString() to payload
     }
-    fun rank(pool:List<Song>,seed:Song,limit:Int):List<Song> {
+    fun rank(pool:List<Song>,seed:Song,limit:Int,recent:List<Song> = emptyList(),saved:List<Song> = emptyList()):List<Song> {
         val now=System.currentTimeMillis()
         val h=hour()
         val history=synchronized(this){ log.filter { now-it.at in 0L..90*DAY } }
@@ -902,6 +902,21 @@ internal object LinkTaste {
             if(prior!=null && prior.artist==seedKey && seedKey!=0 && prior.like>0 && e.like>0 &&
                 e.at-prior.at in 0..1800000L) links[e.artist]=(links[e.artist]?:0.0)+1.5
         }
+        val recentIds=mutableMapOf<Int,Int>()
+        val savedIds=mutableSetOf<Int>()
+        fun accountSignal(song:Song,w:Double) {
+            val a=key(song)
+            if(a!=0) artists[a]=(artists[a]?:0.0)+w
+            val g=genre(song)
+            if(g!=0) genres[g]=(genres[g]?:0.0)+w*0.5
+        }
+        recent.take(100).forEachIndexed { i,song ->
+            val id=song.videoId.hashCode()
+            if(recentIds.putIfAbsent(id,i)==null) accountSignal(song,0.85/(1+i/16.0))
+        }
+        saved.take(100).forEachIndexed { i,song ->
+            if(savedIds.add(song.videoId.hashCode())) accountSignal(song,1.3/(1+i/45.0))
+        }
         val ref=seen[seed.videoId.hashCode()] ?: sound[seedKey]
         val style=genre(seed)
         data class Pick(val song:Song,val artist:Int,val score:Double,val fresh:Boolean)
@@ -918,7 +933,9 @@ internal object LinkTaste {
                 if(ref.energy*f.energy>0) sim+=0.8-min(1.4,abs(ln(ref.energy.toDouble()/f.energy)))
             }
             val penalty=if(last==null) 0.0 else (if(last.like<0) 18.0 else 7.0)/(1+(now-last.at)/21600000.0)
-            val score= -i*0.82 + ((artists[a]?:0.0)*2.3).coerceIn(-2.0,6.5) +
+            val account=(if(id in savedIds) 1.5 else 0.0) -
+                (if(last==null) recentIds[id]?.let { 5.0/(1+it/5.0) } ?: 0.0 else 0.0)
+            val score=account -i*0.82 + ((artists[a]?:0.0)*2.3).coerceIn(-2.0,6.5) +
                 (genres[g]?:0.0).coerceIn(-1.0,2.0)+(if(g!=0 && g==style) 2 else 0)+
                 min(3.0,links[a]?:0.0)+min(2,(plays[id]?:0)/2)+sim-penalty
             Pick(s,a,score,last==null && a!=0 && a !in artists)
@@ -1007,3 +1024,134 @@ edit(d/'ui/screens/ConnectSettings.kt',"    // The PC's addons",'''    var syncR
         onClick = { setRadio(!syncRadio) },
     )
     // The PC's addons''')
+(d/'playback/LinkAccount.kt').write_text(r'''package com.music.bitchord.playback
+
+import com.music.bitchord.data.YtMusicRepository
+import com.music.bitchord.data.innertube.Innertube
+import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.webdav.WebDavConfig
+import com.music.bitchord.data.Http
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.MediaType.Companion.toMediaType
+import java.util.concurrent.TimeUnit
+
+internal object LinkAccount {
+    private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    private data class Snapshot(val identity:String, val at:Long, val recent:List<Song>, val saved:List<Song>)
+    @Volatile private var cache:Snapshot?=null
+    private var loading:Job?=null
+    @Synchronized private fun refresh(id:String):Job {
+        loading?.takeIf { it.isActive }?.let { return it }
+        val job=scope.launch {
+            runCatching {
+                withTimeout(12000L) {
+                    val saved=async { YtMusicRepository.browseSongs("FEmusic_liked_videos").getOrNull()?.songs }
+                    val recent=YtMusicRepository.history().getOrNull()
+                    val library=saved.await()
+                    if(id==Innertube.identity && (recent!=null || library!=null))
+                        cache=Snapshot(id,System.currentTimeMillis(),recent.orEmpty().take(100),library.orEmpty().take(100))
+                }
+            }
+        }
+        loading=job
+        return job
+    }
+    suspend fun rank(pool:List<Song>,seed:Song,limit:Int):List<Song> {
+        val id=Innertube.identity
+        if(id==null) { cache=null; return LinkTaste.rank(pool,seed,limit) }
+        val previous=cache?.takeIf { it.identity==id }
+        if(previous==null || System.currentTimeMillis()-previous.at>120000L) {
+            val job=refresh(id)
+            if(previous==null) withTimeoutOrNull(450L) { job.join() }
+        }
+        val current=cache?.takeIf { it.identity==Innertube.identity && System.currentTimeMillis()-it.at in 0L..900000L }
+        return LinkTaste.rank(pool,seed,limit,current?.recent.orEmpty(),current?.saved.orEmpty())
+    }
+
+    // Optional exact event sync. Reuse the user's existing HTTPS WebDAV folder
+    // only after explicit opt-in to that folder and account. Never follow redirects.
+    private lateinit var prefs:android.content.SharedPreferences
+    val status=MutableStateFlow("사용 안 함")
+    val enabled=MutableStateFlow(false)
+    private var loop:Job?=null
+    private fun target():String {
+        val base=WebDavConfig.normalizeUrl(AppSettings.webdavUrl.value)
+        val user=AppSettings.webdavUsername.value
+        if(user.isBlank() || AppSettings.webdavPassword.value.isBlank() || !base.startsWith("https://")) return ""
+        val uri=runCatching { java.net.URI(base) }.getOrNull() ?: return ""
+        if(uri.host.isNullOrBlank() || uri.userInfo!=null || uri.query!=null || uri.fragment!=null) return ""
+        return user+"\n"+base
+    }
+    fun start(context:android.content.Context){
+        prefs=context.getSharedPreferences("link-cloud-profile",android.content.Context.MODE_PRIVATE)
+        if(target().isNotEmpty() && prefs.getString("target","")==target()) setEnabled(true)
+    }
+    @Synchronized fun setEnabled(on:Boolean){
+        val key=target()
+        loop?.cancel()
+        val ok=on && key.isNotEmpty()
+        enabled.value=ok
+        prefs.edit().putString("target",if(ok) key else "").apply()
+        status.value=if(ok) "연결 중" else if(on) "먼저 HTTPS WebDAV 계정을 설정하세요" else "사용 안 함"
+        if(!ok)return
+        loop=scope.launch {
+            while(isActive && key==target()){
+                val result=runCatching { sync(key) }
+                ensureActive()
+                status.value=if(result.isSuccess) "동기화 완료 · "+java.text.DateFormat.getTimeInstance(3).format(java.util.Date())
+                    else "연결·권한·ETag 확인 필요 · 자동 재시도"
+                delay(60000L)
+            }
+            if(isActive) setEnabled(false)
+        }
+    }
+    private val client by lazy { Http.transportClient.newBuilder()
+        .followRedirects(false).followSslRedirects(false).callTimeout(15,TimeUnit.SECONDS).build() }
+    private fun sync(key:String){
+        val url=key.substringAfter("\n")+"/bitchord-link-taste-v2.txt"
+        val auth=WebDavConfig.basicAuthHeader(key.substringBefore("\n"),AppSettings.webdavPassword.value) ?: error("auth")
+        fun request()=Request.Builder().url(url).header("Authorization",auth).header("Cache-Control","no-cache")
+        val magic="BitChord-Link-2\n"
+        var tag:String?=null
+        check(key==target() && enabled.value)
+        val remote=client.newCall(request().build()).execute().use { r ->
+            if(r.code==404) "" else {
+                check(r.code==200)
+                tag=r.header("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') } ?: error("etag")
+                val body=r.body ?: error("empty")
+                check(!body.source().request(65537L))
+                val text=body.string()
+                require(text.startsWith(magic))
+                text.removePrefix(magic)
+            }
+        }
+        check(key==target() && enabled.value)
+        val merged=LinkTaste.exchange(remote).second
+        if(merged==remote)return
+        val put=request().put((magic+merged).toRequestBody("text/plain; charset=utf-8".toMediaType()))
+        if(tag==null) put.header("If-None-Match","*") else put.header("If-Match",tag!!)
+        check(key==target() && enabled.value)
+        client.newCall(put.build()).execute().use { check(it.code in listOf(200,201,204)) }
+    }
+}
+''')
+
+edit(d/'BitChordApplication.kt','        AppSettings.init(this, authStore)','''        AppSettings.init(this, authStore)
+        com.music.bitchord.playback.LinkAccount.start(this)''')
+edit(d/'ui/screens/ConnectSettings.kt','        SettingsPageTitle(stringResource(R.string.connect_to_pc))','''        SettingsPageTitle(stringResource(R.string.connect_to_pc))
+        val cloud=com.music.bitchord.playback.LinkAccount
+        val cloudOn by cloud.enabled.collectAsStateWithLifecycle()
+        val cloudStatus by cloud.status.collectAsStateWithLifecycle()
+        SettingsGroup {
+            SettingsRow(icon=SfIcons.Wifi, title="YouTube Music 계정 추천",
+                subtitle="같은 계정의 최근 재생과 보관함을 라디오에 자동 반영합니다.")
+            RowDivider()
+            SettingsRow(icon=SfIcons.Wifi, title="상세 기록 동기화 · WebDAV",
+                subtitle=cloudStatus+" · 선택 사항. 설정한 비공개 음악 폴더에 최근 512건의 청취 요약을 저장합니다.",
+                trailing={ IosSwitch(checked=cloudOn,onCheckedChange={cloud.setEnabled(it)}) },
+                onClick={cloud.setEnabled(!cloudOn)})
+        }''')
