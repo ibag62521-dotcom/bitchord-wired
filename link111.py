@@ -1681,3 +1681,7 @@ block=t[start:end].rstrip()
 assert block.endswith('    }\n\n    }')
 block=block[:-len('    }\n\n    }')].rstrip()
 p.write_text(t[:start]+'\n'.join('    '+line for line in block.splitlines())+'\n        }\n    }\n\n'+t[end:])
+
+# Apply the multi-profile patch after the upstream Link integration.
+import subprocess
+subprocess.run(['git', 'apply', str(old / 'multi-server.patch')], check=True)

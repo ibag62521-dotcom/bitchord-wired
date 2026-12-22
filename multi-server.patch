@@ -1,0 +1,418 @@
+diff --git a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+index f3449f5..0e4d213 100644
+--- a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
++++ b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+@@ -1273,6 +1273,8 @@ class PlaybackService : MediaLibraryService() {
+             // background for tracks nobody was waiting on.
+             if (isPlaying) {
+                 trackSelectedAt?.let {
++                    val item=exoPlayer.currentMediaItem
++                    com.music.bitchord.proxy.ServerPool.heard(item?.localConfiguration?.uri?.takeIf { u -> u.isHierarchical }?.getQueryParameter("v") ?: item?.mediaId,SystemClock.elapsedRealtime()-it)
+                     TrackLog.d(
+                         "BitChord",
+                         "TIMING first audio: ${SystemClock.elapsedRealtime() - it}ms since track selected",
+@@ -1497,6 +1499,12 @@ class PlaybackService : MediaLibraryService() {
+          * broken app looks like from the outside.
+          */
+         override fun onPlayerError(error: PlaybackException) {
++            if(error.errorCode==PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
++               error.errorCode==PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
++               error.errorCode==PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
++                val item=player?.currentMediaItem
++                com.music.bitchord.proxy.ServerPool.failed(item?.localConfiguration?.uri?.takeIf { u -> u.isHierarchical }?.getQueryParameter("v") ?: item?.mediaId)
++            }
+             failedListen=player?.currentMediaItem?.mediaId
+             crossfade?.cancelAutoMixVisual()
+             // The player this fired on, which is by definition the one the
+diff --git a/app/src/main/java/com/music/bitchord/proxy/AppWireGuard.kt b/app/src/main/java/com/music/bitchord/proxy/AppWireGuard.kt
+index 3a91445..77831f4 100644
+--- a/app/src/main/java/com/music/bitchord/proxy/AppWireGuard.kt
++++ b/app/src/main/java/com/music/bitchord/proxy/AppWireGuard.kt
+@@ -56,6 +56,26 @@ object AppWireGuard {
+         com.music.bitchord.data.proxy.ProxyRouter.setGlobal(config)
+     }
+ 
++    @Synchronized internal fun switch(c: Context,id:String):Boolean {
++        val auth=credentials ?: return false
++        val port=endpoint?.port ?: return false
++        val profile=try {
++            WireGuardPerformance.read(c).applyTo(WireGuardProfileStore.load(c,id))
++        } catch(_:Exception) { return false }
++        NativeTunnel.stop()
++        ServerPool.current=""
++        blocked=true
++        started=false
++        com.music.bitchord.data.innertube.StreamResolver.forgetResolved()
++        return try {
++            check(NativeTunnel.start(profile,USER,auth.password,port)==port)
++            ServerPool.current=id
++            started=true
++            blocked=false
++            true
++        } catch(_:Exception) { false }
++    }
++
+     val isReady: Boolean get() = started
+     val isBlocked: Boolean get() = blocked
+ 
+@@ -65,8 +85,7 @@ object AppWireGuard {
+         check(wasInitialized.compareAndSet(false, true)) { "WireGuard startup is process-latched" }
+         if (selection.kind != AppProxyKind.WIREGUARD_LOCAL) return Startup(selection)
+         return try {
+-            val importedProfile = WireGuardProfileStore.load(context)
+-            val profile = WireGuardPerformance.read(context).applyTo(importedProfile)
++            val enabled=ServerPool.active(context)
+             val randomBytes = ByteArray(32)
+             SecureRandom().nextBytes(randomBytes)
+             val password = try {
+@@ -78,7 +97,12 @@ object AppWireGuard {
+             }
+             // Native Start parses and validates this exact profile before opening a tunnel.
+             // Import-time validation is retained.
+-            val port = NativeTunnel.start(profile, USER, password, 0)
++            val port = enabled.firstNotNullOfOrNull { id ->
++                try {
++                    val profile=WireGuardPerformance.read(context).applyTo(WireGuardProfileStore.load(context,id))
++                    NativeTunnel.start(profile,USER,password,0).also { ServerPool.current=id }
++                } catch(_:Exception) { null }
++            } ?: throw IOException("No usable local tunnel")
+             check(port in 1..65535) { "WireGuard returned no listener port" }
+             val token = Base64.encodeToString(
+                 "$USER:$password".toByteArray(StandardCharsets.US_ASCII),
+@@ -86,6 +110,7 @@ object AppWireGuard {
+             )
+             credentials = Credentials(USER, password)
+             started = true
++            ServerPool.install(context.applicationContext)
+             Startup(
+                 route = AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, LOCAL, port),
+                 proxyAuthorization = "Basic $token",
+diff --git a/app/src/main/java/com/music/bitchord/proxy/ServerPool.kt b/app/src/main/java/com/music/bitchord/proxy/ServerPool.kt
+new file mode 100644
+index 0000000..920ee2b
+--- /dev/null
++++ b/app/src/main/java/com/music/bitchord/proxy/ServerPool.kt
+@@ -0,0 +1,89 @@
++package com.music.bitchord.proxy
++
++import android.content.Context
++import app.morphe.extension.shared.wireguard.NativeTunnel
++import com.music.bitchord.data.innertube.StreamResolver
++import kotlinx.coroutines.*
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import java.io.IOException
++
++internal object ServerPool {
++    private fun prefs(c:Context)=c.getSharedPreferences("link_servers",0)
++    fun ids(c:Context)=prefs(c).getString("ids",null)?.split(",")
++        ?: if(WireGuardProfileStore.hasProfile(c)) listOf("base") else emptyList()
++    fun name(c:Context,id:String)=prefs(c).getString(id,null)
++        ?: c.getSharedPreferences("link_profile_label",0).getString("name",null) ?: "WireGuard"
++    fun enabled(c:Context,id:String)=prefs(c).getBoolean("on$id",true)
++    fun active(c:Context)=ids(c).filter { enabled(c,it) }
++    fun toggle(c:Context,id:String) {
++        val on=enabled(c,id)
++        if(!on || active(c).size>1) prefs(c).edit().putBoolean("on$id",!on).apply()
++    }
++    fun add(c:Context,batch:List<Pair<String,String>>) {
++        val all=ids(c).toMutableList()
++        val retired=mutableListOf<String>()
++        val edit=prefs(c).edit()
++        if("base" in all) edit.putString("base",name(c,"base"))
++        val known=all.associateBy { name(c,it) }.toMutableMap()
++        require(batch.map{it.first}.distinct().size==batch.size)
++        batch.forEach { NativeTunnel.validate(it.second) }
++        val changes=batch.map { (label,text) ->
++            val id=java.util.UUID.randomUUID().toString()
++            known[label]?.let { all.remove(it); retired.add(it) }
++            all.add(id)
++            edit.putString(id,label)
++            id to text
++        }
++        require(all.size<=32)
++        changes.forEach { (id,text)-> WireGuardProfileStore.saveValidated(c,text,id) }
++        check(edit.putString("ids",all.joinToString(",")).commit())
++        retired.forEach { WireGuardProfileStore.discard(c,it) }
++    }
++    val rank=ServerRank()
++    @Volatile var current="base"
++    private val gate=Mutex()
++    @Volatile private var pending:Pair<String,String>?=null
++    fun failed(id:String?) {
++        if(id!=null && StreamResolver.foreground(id) && current.isNotEmpty()) {
++            rank.failure(id,current)
++            pending=null
++        }
++    }
++    fun heard(id:String?,time:Long) {
++        val p=pending ?: return
++        if(p.first==id && p.second==current) {
++            rank.success(p.first,current,time)
++            pending=null
++        }
++    }
++    fun install(c:Context) {
++        StreamResolver.routePlayback={ id,resolve ->
++            withContext(Dispatchers.IO) {
++                gate.withLock {
++                    val choices=rank.order(id,active(c),current).take(3)
++                    var last:IOException?=null
++                    for(server in choices) {
++                        ensureActive()
++                        if(!StreamResolver.foreground(id)) throw CancellationException("Track changed")
++                        if(server!=current && !AppWireGuard.switch(c,server)) {
++                            rank.failure(id,server)
++                            continue
++                        }
++                        pending=id to server
++                        try { return@withLock resolve() }
++                        catch(e:StreamResolver.PermanentlyUnplayableException) { throw e }
++                        catch(e:IOException) {
++                            ensureActive()
++                            if(!StreamResolver.foreground(id)) throw e
++                            pending=null
++                            rank.failure(id,server)
++                            last=e
++                        }
++                    }
++                    throw last ?: IOException("WireGuard unavailable")
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/music/bitchord/proxy/ServerRank.kt b/app/src/main/java/com/music/bitchord/proxy/ServerRank.kt
+new file mode 100644
+index 0000000..056459d
+--- /dev/null
++++ b/app/src/main/java/com/music/bitchord/proxy/ServerRank.kt
+@@ -0,0 +1,53 @@
++package com.music.bitchord.proxy
++
++internal class ServerRank(private val now: () -> Long = { System.nanoTime()/1000000 }) {
++    private class Sample {
++        var count=0
++        var errors=0
++        var startup=1800L
++        var blockedUntil=0L
++        var ping=0L
++        var speed=0.0
++    }
++    private var plays=0
++    private val samples=mutableMapOf<String,Sample>()
++    private val wins=LinkedHashMap<String,Pair<String,Long>>()
++    private fun sample(id:String)=samples.getOrPut(id){Sample()}
++    @Synchronized fun success(track:String,id:String,ms:Long) {
++        val s=sample(id)
++        plays++
++        val time=ms.coerceIn(1,30000)
++        s.startup=if(s.count++==0) time else (3*s.startup+time)/4
++        s.blockedUntil=0
++        wins.remove(track)
++        wins[track]=id to now()+1800000
++        if(wins.size>256) wins.remove(wins.keys.first())
++    }
++    @Synchronized fun failure(track:String,id:String) {
++        if(wins[track]?.first==id) wins.remove(track)
++        sample(id).apply { errors++; blockedUntil=now()+45000 }
++    }
++    @Synchronized fun probe(id:String,ms:Long,mbps:Double) {
++        sample(id).apply { ping=ms; speed=mbps }
++    }
++    @Synchronized fun status(id:String):String {
++        val s=sample(id)
++        return when {
++            s.blockedUntil>now() -> "재시도 대기"
++            s.count>0 -> "시작 ${s.startup} ms"
++            else -> "미측정"
++        } + if(s.ping>0) " · ${s.ping} ms · %.1f Mbps".format(s.speed) else ""
++    }
++    @Synchronized fun order(track:String,ids:List<String>,current:String):List<String> {
++        val time=now()
++        val winner=wins[track]?.takeIf{it.second>time}?.first
++        return ids.distinct().sortedBy { id ->
++            val s=sample(id)
++            val explore = winner==null && plays>0 && plays%5==0 && s.count==0 && s.errors==0
++            s.startup - (if(explore) 2500 else 0) + 2400.0*s.errors/(1+s.count+s.errors) +
++                s.ping*0.4 + (if(s.speed>0) 800/s.speed.coerceAtLeast(1.0) else 80.0) +
++                (if(s.blockedUntil>time) 100000 else 0) -
++                (if(id==winner) 1100 else 0) - (if(id==current) 250 else 0)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/music/bitchord/proxy/WireGuardImportFlow.kt b/app/src/main/java/com/music/bitchord/proxy/WireGuardImportFlow.kt
+index ad66b2e..460cc89 100644
+--- a/app/src/main/java/com/music/bitchord/proxy/WireGuardImportFlow.kt
++++ b/app/src/main/java/com/music/bitchord/proxy/WireGuardImportFlow.kt
+@@ -38,7 +38,9 @@ import kotlinx.coroutines.withContext
+ object WireGuardConfImporter {
+     class InvalidExtension : IOException("Expected a .conf document")
+ 
+-    suspend fun importAndActivate(context: Context, uri: Uri) = withContext(Dispatchers.IO) {
++    suspend fun importAndActivate(context: Context, uris: List<Uri>) = withContext(Dispatchers.IO) {
++        require(uris.size in 1..32)
++        val batch=uris.map { uri ->
+         val resolver: ContentResolver = context.contentResolver
+         val displayName = resolver.query(
+             uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+@@ -55,10 +57,13 @@ object WireGuardConfImporter {
+             ?: throw IOException("Unable to read configuration")
+         // Native validates the WireGuard profile before it is stored, and the
+         // private key is persisted encrypted with AndroidKeyStore AES-GCM.
+-        WireGuardProfileStore.saveValidated(context, profile)
++        displayName.filterNot { it.isISOControl() }.take(100) to profile
++        }
++        ServerPool.add(context,batch)
++        val displayName=ServerPool.name(context,ServerPool.active(context).first())
+         context.getSharedPreferences("link_profile_label", Context.MODE_PRIVATE).edit()
+             .putString("name", displayName.filterNot { it.isISOControl() }.take(100)).apply()
+-        WireGuardPerformance.reset(context)
++
+         // commit() is synchronous. The helper process will kill this process
+         // immediately after confirmation, so queued .apply() is not safe.
+         AppProxyStore.save(
+@@ -83,8 +88,8 @@ fun rememberWireGuardImportUiState(): WireGuardImportUiState {
+     var importing by remember { mutableStateOf(false) }
+     var restartRequired by remember { mutableStateOf(false) }
+     var error by remember { mutableStateOf<String?>(null) }
+-    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+-        if (uri != null && !importing && !restartRequired) {
++    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uri ->
++        if (uri.isNotEmpty() && !importing && !restartRequired) {
+             scope.launch {
+                 importing = true
+                 error = null
+diff --git a/app/src/main/java/com/music/bitchord/proxy/WireGuardPerformance.kt b/app/src/main/java/com/music/bitchord/proxy/WireGuardPerformance.kt
+index afd7a12..30d5d15 100644
+--- a/app/src/main/java/com/music/bitchord/proxy/WireGuardPerformance.kt
++++ b/app/src/main/java/com/music/bitchord/proxy/WireGuardPerformance.kt
+@@ -61,7 +61,7 @@ internal data class WireGuardPerformance(
+     fun save(context: Context) {
+         require(mtu in MTU_OPTIONS)
+         // The native validator checks that DNS remains inside the peer's AllowedIPs.
+-        NativeTunnel.validate(applyTo(WireGuardProfileStore.load(context)))
++        ServerPool.active(context).forEach { id -> NativeTunnel.validate(applyTo(WireGuardProfileStore.load(context,id))) }
+         check(
+             preferences(context).edit()
+                 .putInt("mtu", mtu)
+diff --git a/app/src/main/java/com/music/bitchord/proxy/WireGuardProfileStore.kt b/app/src/main/java/com/music/bitchord/proxy/WireGuardProfileStore.kt
+index e5b8e7f..c4a3009 100644
+--- a/app/src/main/java/com/music/bitchord/proxy/WireGuardProfileStore.kt
++++ b/app/src/main/java/com/music/bitchord/proxy/WireGuardProfileStore.kt
+@@ -33,7 +33,7 @@ object WireGuardProfileStore {
+     private const val TAG_BITS = 128
+     private val magic = byteArrayOf(0x42, 0x43, 0x57, 0x47, 0x01)
+ 
+-    fun hasProfile(context: Context): Boolean = try {
++    fun hasProfile(context: Context): Boolean = context.getSharedPreferences("link_servers",0).contains("ids") || try {
+         file(context).openRead().use { true }
+     } catch (_: FileNotFoundException) {
+         false
+@@ -61,7 +61,7 @@ object WireGuardProfileStore {
+     }
+ 
+     @Synchronized
+-    fun saveValidated(context: Context, profile: String) {
++    fun saveValidated(context: Context, profile: String, slot:String="base") {
+         val plaintext = profile.toByteArray(StandardCharsets.UTF_8)
+         require(plaintext.isNotEmpty() && plaintext.size <= MAX_PROFILE_BYTES) { "Invalid profile size" }
+         try {
+@@ -74,7 +74,7 @@ object WireGuardProfileStore {
+             val iv = cipher.iv
+             require(iv.size == IV_BYTES) { "Unexpected encryption IV" }
+             val ciphertext = cipher.doFinal(plaintext)
+-            val destination = file(context)
++            val destination = file(context,slot)
+             var stream: java.io.FileOutputStream? = null
+             try {
+                 stream = destination.startWrite()
+@@ -92,9 +92,9 @@ object WireGuardProfileStore {
+     }
+ 
+     @Synchronized
+-    fun load(context: Context): String {
++    fun load(context: Context, slot:String="base"): String {
+         val max = MAX_PROFILE_BYTES + magic.size + IV_BYTES + TAG_BITS / 8
+-        val encrypted = file(context).openRead().use { input ->
++        val encrypted = file(context,slot).openRead().use { input ->
+             val bytes = ByteArrayOutputStream()
+             val buffer = ByteArray(4096)
+             while (true) {
+@@ -133,8 +133,9 @@ object WireGuardProfileStore {
+             .onUnmappableCharacter(CodingErrorAction.REPORT)
+             .decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
+ 
+-    private fun file(context: Context): AtomicFile =
+-        AtomicFile(File(context.noBackupFilesDir, FILE_NAME))
++    internal fun discard(context:Context,slot:String) = file(context,slot).delete()
++    private fun file(context: Context, slot:String="base"): AtomicFile =
++        AtomicFile(File(context.noBackupFilesDir, if(slot=="base") FILE_NAME else "$FILE_NAME.$slot"))
+ 
+     private fun key(create: Boolean): SecretKey {
+         val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+diff --git a/app/src/main/java/com/music/bitchord/ui/components/ProxyEditorAlert.kt b/app/src/main/java/com/music/bitchord/ui/components/ProxyEditorAlert.kt
+index 64438a9..4489a1e 100644
+--- a/app/src/main/java/com/music/bitchord/ui/components/ProxyEditorAlert.kt
++++ b/app/src/main/java/com/music/bitchord/ui/components/ProxyEditorAlert.kt
+@@ -77,6 +77,7 @@ fun GlobalProxyEditorAlert(
+     val ko = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language == "ko"
+     fun label(k: String, e: String) = if (ko) k else e
+     val wg = rememberWireGuardImportUiState()
++    var servers by remember { mutableStateOf(ServerPool.active(context)) }
+     val endpoint = AppWireGuard.endpoint
+     val saved = AppSettings.proxyConfig
+     val hasProfile = remember { WireGuardProfileStore.hasProfile(context) }
+@@ -196,12 +197,21 @@ fun GlobalProxyEditorAlert(
+                         Surface(shape = shape, color = colors.surfaceVariant.copy(alpha = 0.30f), modifier = Modifier.fillMaxWidth()) {
+                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                 Text(label("WireGuard 프로필","WireGuard profile"), fontWeight = FontWeight.Bold)
+-                                Text(if (!hasProfile) label("등록된 프로필 없음","No profile saved") else
+-                                    context.getSharedPreferences("link_profile_label", 0).getString("name", null)
+-                                        ?: label("저장된 프로필","Saved profile"), color = colors.onSurfaceVariant)
++                                ServerPool.ids(context).forEach { id ->
++                                    OutlinedButton(enabled = !busy && (id !in servers || servers.size>1),onClick={
++                                        ServerPool.toggle(context,id)
++                                        servers=ServerPool.active(context)
++                                    }) {
++                                        Text((if(id in servers) "✓ " else "○ ")+ServerPool.name(context,id)+
++                                            (if(id==ServerPool.current && AppWireGuard.isReady) " · 현재 터널" else "")+
++                                            " · "+ServerPool.rank.status(id))
++                                    }
++                                }
++                                Text("같은 이름의 파일은 교체됩니다. 서버 변경은 다음 곡 요청부터 적용됩니다.")
++                                if(!hasProfile) Text(label("등록된 프로필 없음","No profile saved"),color=colors.onSurfaceVariant)
+                                 OutlinedButton(onClick = wg.openConf, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                                     Text(if (wg.importing) stringResource(R.string.fourpril_conf_importing)
+-                                        else if (hasProfile) label("다른 .conf 파일 불러오기","Replace .conf file")
++                                        else if (hasProfile) label("여러 .conf 파일 추가","Add .conf files")
+                                         else stringResource(R.string.link_import))
+                                 }
+                                 Text(label("가져오면 프로필을 저장하고 앱을 다시 시작합니다.", "Import saves the profile and requires an app restart."),
+@@ -255,6 +265,7 @@ fun GlobalProxyEditorAlert(
+                                 scope.launch {
+                                     try {
+                                         val sample = runCatching { measureWireGuardSpeed() }.getOrNull()
++                                        if(sample!=null) ServerPool.rank.probe(ServerPool.current,sample.responseMs,sample.megabitsPerSecond)
+                                         status = if (sample == null) ProxyStatus(label("속도 측정 실패","Speed test failed"), false)
+                                             else ProxyStatus("%.1f Mbps  ·  %d ms".format(sample.megabitsPerSecond, sample.responseMs), true)
+                                     } finally { testing = false }
+diff --git a/shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/innertube/StreamResolver.kt b/shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/innertube/StreamResolver.kt
+index 0c66df4..4409451 100644
+--- a/shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/innertube/StreamResolver.kt
++++ b/shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/innertube/StreamResolver.kt
+@@ -292,7 +292,14 @@ object StreamResolver {
+      * starting a track, and ExoPlayer asks again for every re-open: each seek
+      * outside the buffer, and each range the cache fills in.
+      */
++    @Volatile var routePlayback: (suspend (String, suspend () -> String) -> String)? = null
++    fun foreground(id:String) = playingId == id
+     suspend fun resolve(videoId: String): String {
++        val route = routePlayback
++        if(route!=null && foreground(videoId)) return route(videoId) { resolveHere(videoId) }
++        return resolveHere(videoId)
++    }
++    private suspend fun resolveHere(videoId: String): String {
+         init
+ 
+         recent[videoId]
