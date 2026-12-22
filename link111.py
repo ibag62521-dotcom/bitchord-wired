@@ -1155,3 +1155,106 @@ edit(d/'ui/screens/ConnectSettings.kt','        SettingsPageTitle(stringResource
                 trailing={ IosSwitch(checked=cloudOn,onCheckedChange={cloud.setEnabled(it)}) },
                 onClick={cloud.setEnabled(!cloudOn)})
         }''')
+
+# Playback startup: keep the original quality, transport and media validation.
+policy=s/'innertube/StartupBackoff.kt'
+policy.write_text('''package com.music.bitchord.data.innertube
+
+/** Only speculative work is paused. A tap always takes the normal playback path. */
+internal class StartupBackoff(private val now: () -> Long) {
+    private val blocked = linkedMapOf<String, Long>()
+    @Synchronized fun pause(id: String) {
+        blocked.remove(id)
+        if (blocked.size >= 64) blocked.remove(blocked.keys.first())
+        blocked[id] = now() + 30_000L
+    }
+    @Synchronized fun allowed(id: String): Boolean {
+        val until = blocked[id] ?: return true
+        if (now() < until) return false
+        blocked.remove(id)
+        return true
+    }
+    @Synchronized fun success(id: String) { blocked.remove(id) }
+    @Synchronized fun clear() { blocked.clear() }
+    fun challenge(error: Throwable, matches: (Throwable) -> Boolean): Boolean =
+        generateSequence(error) { it.cause }.take(8).any(matches)
+}
+''')
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    fun forgetResolved() {','''    private val startupBackoff = StartupBackoff { MonotonicClock.nowMs() }
+    fun canPreload(id: String) = startupBackoff.allowed(id)
+    fun resolvingOther(id: String) = inFlight.keys.any { it != id }
+
+    fun forgetResolved() {
+        startupBackoff.clear()''')
+edit(p,'        InnerTubeXResolver.onSessionChanged()', '''        InnerTubeXResolver.onSessionChanged()
+        forgetResolved()''')
+edit(p,'                // A verdict about the content, not about this minute.', '''                if (startupBackoff.challenge(e) {
+                    it is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException ||
+                        it is ReCaptchaException
+                }) {
+                    startupBackoff.pause(videoId)
+                    TrackLog.w(TAG, "Authentication required, ending extractor retries for $videoId")
+                    throw e
+                }
+                // A verdict about the content, not about this minute.''')
+edit(p,'        remember(videoId, stream.url)\n','')
+edit(p,'            resolveUncached(videoId)\n','''            val session = InnerTubeXResolver.sessionGeneration.value
+            resolveUncached(videoId).also { resolved ->
+                // Publish before releasing the shared deferred, once per walk.
+                if (session == InnerTubeXResolver.sessionGeneration.value) {
+                    startupBackoff.success(videoId)
+                    remember(videoId, resolved.url)
+                }
+            }
+''')
+edit(p,'        routeMemory.forgetInnerTube(videoId)\n        recent.remove(videoId)','''        val entry = recent[videoId]
+        if (entry == null || (entry.url == url && recent.remove(videoId, entry))) {
+            routeMemory.forgetInnerTube(videoId)
+        }''')
+edit(p,'                    TrackLog.w(\n                        TAG,\n                        "probe $verdict:', '''                    val routeType = runCatching {
+                        com.music.bitchord.data.proxy.ProxyRouter.proxyFor(response.request.url.toUri()).type().name
+                    }.getOrDefault("UNKNOWN")
+                    TrackLog.w(
+                        TAG,
+                        "configuredRoute=$routeType sessionPresent=${!Innertube.cookie.isNullOrBlank()} probe $verdict:''')
+p=d/'playback/AudioCache.kt'
+edit(p,'                        fetch(next, 0, PRELOAD_BYTES)','''                        if (warmed == null && !StreamResolver.canPreload(next)) return@launch
+                        fetch(next, 0, PRELOAD_BYTES)''')
+edit(p,'                        fetchWhole(next)','''                        if (warmed != null || StreamResolver.canPreload(next)) fetchWhole(next)''')
+edit(p,'                    for (id in videoIds.take(QUEUE_LOOKAHEAD + 1).let { if (cacheBytes) it.drop(1) else it }) {','''                    val candidates = videoIds.take(QUEUE_LOOKAHEAD + 1).distinct()
+                    for (id in if (cacheBytes) candidates.drop(1) else candidates) {
+                        if (!StreamResolver.canPreload(id)) continue
+                        // Give the immediate next track priority over distant lookahead.
+                        if (id != next && StreamResolver.resolvingOther(id)) {
+                            delay(QUEUE_RESOLVE_STAGGER_MS)
+                            if (StreamResolver.resolvingOther(id) || !StreamResolver.canPreload(id)) continue
+                        }''')
+p=P('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/PlaybackRouteMemoryTest.kt')
+edit(p,'class PlaybackRouteMemoryTest {','''class PlaybackRouteMemoryTest {
+    @Test fun boundedSpeculationPause() {
+        var t = 0L
+        val b = StartupBackoff { t }
+        b.pause("x")
+        assertTrue(b.allowed("y"))
+        t = 29999L
+        assertFalse(b.allowed("x"))
+        t++
+        assertTrue(b.allowed("x"))
+        b.pause("x")
+        b.success("x")
+        assertTrue(b.allowed("x"))
+        repeat(65) { b.pause(it.toString()) }
+        assertTrue(b.allowed("0"))
+        assertFalse(b.allowed("64"))
+        b.clear()
+        assertTrue(b.allowed("64"))
+    }
+
+    @Test fun wrappedChallengeIsDistinctFromTransientIo() {
+        val b = StartupBackoff { 0L }
+        val challenge = Exception()
+        assertTrue(b.challenge(java.io.IOException(challenge)) { it === challenge })
+        assertFalse(b.challenge(java.net.SocketTimeoutException()) { it === challenge })
+    }
+''')
