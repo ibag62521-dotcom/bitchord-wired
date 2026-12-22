@@ -2,32 +2,24 @@
 
 **Independent, unofficial modification of BitChord · 비공식 커뮤니티 개조판**
 
-BitChord Link는 앱 내부 네트워크 설정과 연결 안정성을 개선하는 독립 프로젝트입니다. 원작자 Kushagra Singh, TeamBitChord 및 원본 기여자에게 모든 원작의 공로를 돌립니다. 공식 릴리스나 원작자의 보증을 의미하지 않습니다.
+BitChord 원본의 재생 방식에 개인 맞춤 추천과 앱 전용 WireGuard 설정을 더했습니다. Kushagra Singh, TeamBitChord 및 원본 기여자의 작업을 기반으로 하며 원작자의 보증을 받지 않은 독립 개조판입니다.
 
-## 다운로드 · Downloads
+## 다운로드
 
-| 플랫폼 | 최신 테스트 빌드 | 설치 |
+| 플랫폼 | 버전 | 설치 파일 |
 | --- | --- | --- |
-| Android (ARM64) | 1.11.1.19 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Android-arm64-v8a.apk) |
-| Windows 11 (x64) | 1.11.0.5 MultiServer · 기반 BitChord PC 1.11 | [EXE 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Windows-x64.exe) |
+| Windows 11 x64 | 1.11.0.6 | [EXE](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.23-radio/BitChord-Link-Windows-x64.exe) · [ZIP](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.23-radio/BitChord-Link-Windows-x64.zip) |
+| Android ARM64 | 원본 1.11.1 기반 | 이번 버전 배포 보류 |
 
-[전체 릴리스 / 이전 버전](https://github.com/ibag62521-dotcom/bitchord-wired/releases) · [다운로드 안내](https://ibag62521-dotcom.github.io/bitchord-wired/) · [변경 기록](CHANGELOG-LINK.md) · [소스와 라이선스](SOURCE-LINK.md)
+[다운로드 페이지](https://ibag62521-dotcom.github.io/bitchord-wired/) · [릴리스](https://github.com/ibag62521-dotcom/bitchord-wired/releases/tag/link-2026.12.23-radio) · [변경 기록](CHANGELOG-LINK.md) · [소스 및 빌드](SOURCE-LINK.md)
 
-Android는 ARM64 기기용 APK입니다. 이전 Link 설치와 서명이 같을 때 업데이트할 수 있습니다. Windows는 앱을 종료한 뒤 EXE를 실행하세요. Windows 설치 프로그램은 Authenticode 서명이 없습니다. 보안 경고를 무시하거나 보호 기능을 해제하지 마세요. 해시가 일치하는지 확인하고 평가 후 사용하세요. 실기기 및 실제 계정 로그인·VPN 서버 연결은 모든 경우에 테스트되지 않았습니다.
+Windows 앱을 종료하고 설치하세요. 설치 파일은 코드 서명이 없습니다. [SHA-256 목록](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.23-radio/SHA256SUMS.txt)으로 파일을 확인하세요.
 
-## MultiServer 업데이트
+## 사용 방법
 
-네트워크 설정에서 WireGuard 파일을 최대 32개까지 등록할 수 있습니다. 곡별 재생 이력과 응답 속도를 바탕으로 서버를 고릅니다. 실제 재생 속도는 연결 상태에 따라 달라집니다.
-
-## Account Radio 업데이트
-
-같은 YouTube Music 계정의 최근 재생과 보관함을 라디오와 자동재생에 반영합니다. 더 자세한 청취 요약은 Connect 또는 개인 WebDAV로 공유할 수 있습니다. [최신 업데이트 내역과 해시](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest)
-
-## Link 변경 사항
-
-- Android: WireGuard 설정 파일 가져오기 및 앱 내부 프록시, 연결 설정.
-- Windows: 설정 내 네트워크 페이지, 시스템/수동 프록시/WireGuard 선택, DNS·MTU, 시작 오류 복구.
-- 기존 BitChord 기능을 바탕으로 한 변경이며 서비스 접근이나 재생 품질을 보장하지 않습니다.
+- 설정 → 네트워크에서 현재 연결을 확인하고 WireGuard를 선택한 뒤 개인 .conf 파일 하나를 불러옵니다. 새 파일을 적용할 때까지 곡별 자동 전환 없이 선택한 연결을 사용합니다.
+- 같은 YouTube Music 계정의 청취 기록과 보관함을 라디오와 자동재생에 반영합니다. Connect 또는 선택한 WebDAV 서버로 청취 요약을 공유할 수 있습니다.
+- 이전 다중 서버 버전에서 Windows는 저장된 선택 프로필을, Android는 활성 목록의 첫 프로필을 사용합니다. 새 파일을 가져오면 해당 파일을 우선합니다. 이전 프로필의 원본 파일을 따로 보관하세요.
 
 ## 출처 · Credits
 
