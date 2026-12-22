@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: link-2026.12.22-multiserver
+      TAG: link-2026.12.23-radio
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,34 +24,45 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check proposed download page at phone and desktop widths
+        run: |
+          unset GH_TOKEN
+          python3 -m venv "$RUNNER_TEMP/web-check"
+          source "$RUNNER_TEMP/web-check/bin/activate"
+          python3 -m pip install playwright
+          python3 - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          import shutil
+          with sync_playwright() as w:
+              browser=w.chromium.launch(executable_path=shutil.which("google-chrome"),args=["--no-sandbox"])
+              page=browser.new_page()
+              page.goto(Path("windows-multi/preview.html").resolve().as_uri())
+              for width in [320,360,412,720,768,1280]:
+                  page.set_viewport_size({"width":width,"height":840})
+                  assert page.evaluate("document.documentElement.scrollWidth<=innerWidth"),width
+                  assert page.locator('a[href$=".exe"]').count()==1
+                  assert not page.locator('a[href*=".apk"]').count()
+              browser.close()
+          PY
       - name: Download tested builds and verify exact checksums
         run: |
           set -euo pipefail
-          verify_run() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" | jq -e --arg sha "$2" --arg branch "$3" '.head_sha==$sha and .head_branch==$branch and .event=="push" and .conclusion=="success"'
-          }
-          verify_run 51038933532 f23050449fb9402e36a9e44dfdd1ac48c687f2b6 build/link-1111-conf
-          verify_run 50808834768 fdc097b65d9c9c8d474b8dcb5ec6992c91cb74ed build/link-windows-111
-          mkdir -p release-files android-tested pc-tested
-          gh run download 51038933532 -R "$GITHUB_REPOSITORY" -n Bitchord-Link-1.11.1 -D android-tested
-          gh run download 50808834768 -R "$GITHUB_REPOSITORY" -n LinkSetup -D pc-tested
-          echo '4c6f0553f77c63e06b8e89c69ef0760075a49edb077439555674652353f555ba  android-tested/Bitchord-Link-arm64-v8a.apk' | sha256sum -c
-          echo '4c2ecc747cf7b2d46e78851beabc656cbed5f6d3452d773a84af02eca6be3dd7  pc-tested/BitChord-Link-1.11.0-AccountRadio-win-x64.exe' | sha256sum -c
-          mv pc-tested/BitChord-Link-1.11.0-AccountRadio-win-x64.exe base.exe
-          env -u GH_TOKEN bash windows-multi/package.sh base.exe pc-tested/BitChord-Link-1.11.0.5-MultiServer-win-x64.exe
-          cp pc-tested/BitChord-Link-1.11.0.5-MultiServer-win-x64.exe release-files/BitChord-Link-Windows-x64.exe
-          echo '5487bbb71dcedaa7bb2b41a54e2f449ad1a814e543fbf5bb1950110b76b9217c  release-files/BitChord-Link-Windows-x64.exe' | sha256sum -c
-          git archive --format=tar.gz HEAD windows-multi >release-files/source-windows-multi.tar.gz
-          cp android-tested/Bitchord-Link-arm64-v8a.apk release-files/BitChord-Link-Android-arm64-v8a.apk
+          mkdir -p release-files pc-tested
+          curl -fsSL --retry 3 https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22/BitChord-Link-Windows-x64.exe -o base.exe
+          env -u GH_TOKEN bash windows-multi/package.sh base.exe pc-tested/BitChord-Link-1.11.0.6-win-x64.exe
+          cp pc-tested/*.exe release-files/BitChord-Link-Windows-x64.exe
+          echo '018583a01f6f22aebed361c22e927848bfd01206405f6bc1c5819a17a013a827  release-files/BitChord-Link-Windows-x64.exe' | sha256sum -c
+          git archive --format=tar.gz HEAD windows-multi >release-files/source-windows-radio.tar.gz
       - uses: actions/checkout@v4
         with:
           repository: kushagrasinghx/BitChord
-          ref: 99f43f42ae37dedf3f5f021b1ede437662198f7b
+          ref: 7fea3d11b6e76d142ff78ce36fd24034c820cac0
           path: source/android-original
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: f23050449fb9402e36a9e44dfdd1ac48c687f2b6
+          ref: 403b0cb91211c5b0122ce60f59b09118b4c9ee81
           path: source/android-link
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -92,6 +103,12 @@ jobs:
       - name: Publish verified release with source alongside binaries
         run: |
           set -euo pipefail
+          for i in {1..60}; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51109897657" --jq .status)
+            if [ "$status" = completed ]; then break; fi
+            sleep 20
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51109897657" | jq -e '.head_sha=="403b0cb91211c5b0122ce60f59b09118b4c9ee81" and .conclusion=="success"'
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists; refusing to overwrite published assets."
             exit 1
@@ -99,22 +116,21 @@ jobs:
           cat > /tmp/link-release.md <<'NOTES'
           Independent unofficial BitChord modification / 비공식 개조판.
 
-          [Android APK](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22-multiserver/BitChord-Link-Android-arm64-v8a.apk) · [Windows EXE](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22-multiserver/BitChord-Link-Windows-x64.exe)
+          [Windows EXE](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.23-radio/BitChord-Link-Windows-x64.exe) · [Windows ZIP](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.23-radio/BitChord-Link-Windows-x64.zip)
 
-          ## 2026-12-22 · MultiServer
-
-          Android 1.11.1.19 ARM64 · Windows 1.11.0.5 x64
-
-          - 설정 → 네트워크 → WireGuard에서 여러 국가의 .conf 파일을 최대 32개까지 등록할 수 있습니다. 파일 이름으로 서버를 구분하며 같은 이름의 설정은 교체됩니다.
-          - 새 곡을 요청할 때 이전 재생 성공 기록과 시작 시간, 실패율을 비교합니다. 앱 실행 중 곡별 성공 기록을 30분간 유지합니다. 실패 시 한 요청에서 최대 3개 서버를 시도합니다.
-          - 기존 프로필과 직접 연결, 수동 프록시 및 다음 곡 미리 불러오기를 유지합니다. 개인 서버 설정은 제공하지 않습니다. 터널 전환 중 다른 요청이 끊길 수 있습니다.
-          - Android 15와 17 에뮬레이터에서 실행과 재실행을 확인했습니다. Android 17에서 기존 Link 업데이트 설치도 확인했습니다. Windows는 설치파일 내용과 모의 서버 전환을 검사했습니다. 실제 Windows 실행과 실서버 재생 속도는 확인하지 못했습니다.
-          - Windows 설치 전 앱을 종료하세요. 설치파일은 Authenticode 미서명입니다. 다운로드 후 SHA256SUMS.txt와 비교하세요.
-
+          ## 2026-12-23 · 개인 맞춤 추천과 단일 연결
+          
+          Windows 11 x64 · 1.11.0.6
+          
+          - 곡마다 서버를 자동 교체하는 기능을 제거하고 원본 재생 엔진을 사용합니다.
+          - 설정 → 네트워크에서 현재 연결을 확인하고 WireGuard .conf 파일 하나를 선택해 적용할 수 있습니다. DNS와 MTU는 고급 설정에서 변경합니다.
+          - 계정 기반 추천, Connect 및 선택적 WebDAV 취향 동기화를 유지합니다.
+          - Windows 설치 전 앱을 완전히 종료하세요. 설치 파일은 코드 서명이 없습니다. SHA256SUMS.txt와 비교해 주세요. Windows 실기기 실행 및 외부 터널 연결은 확인하지 못했습니다.
+          - Android는 재생·버퍼링·캐시·재시도 변경을 되돌렸습니다. 이번 릴리스는 Android 소스만 포함합니다.
           Original projects: [BitChord Android](https://github.com/kushagrasinghx/BitChord) by Kushagra Singh and contributors, [BitChord PC](https://github.com/TeamBitChord/BitChord-PC) by TeamBitChord and contributors. [WireGuard integration](https://github.com/seo-rii/morphe-patches) and [04pril](https://github.com/04pril/BitChord-Android). This release is not endorsed by the upstream developers.
 
           GPLv3. The source archives below include pinned upstream revisions, modifications and build scripts. Read SOURCE-LINK.md for build instructions and limitations. Verify downloads using SHA256SUMS.txt. Report Link issues to this fork; never upload personal keys or proxy credentials.
           NOTES
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitChord Link · MultiServer · Android 1.11.1.19 / Windows 1.11.0.5" --notes-file /tmp/link-release.md --draft release-files/*
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitChord Link · Windows 1.11.0.6 · 개인 맞춤 추천과 단일 연결" --notes-file /tmp/link-release.md --draft release-files/*
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"

@@ -20,9 +20,9 @@ rm -f app/Uninstall.exe
 npm install --ignore-scripts --no-audit --no-fund @electron/asar@4.3.4
 node_modules/.bin/asar extract app/resources/app.asar full
 (cd full && git apply --whitespace=nowarn "$here/windows.patch")
-for js in full/out/{rank,link}.cjs full/renderer/assets/{engine-*,NetworkPage}.js; do node --check "$js"; done
+for js in full/out/link.cjs full/renderer/assets/{engine-*,NetworkPage}.js; do node --check "$js"; done
 node_modules/.bin/asar pack full app/resources/app.asar --unpack '*.node'
-echo '97d7a02cb71c639706a7a71e891c1077f4017d1b72186ee9d05c3e8d13d1b002  app/resources/app.asar' | sha256sum -c
+echo 'f9e6888b7c01bd87077ca70607354101064a8d6e0878cd59075927f4f56c1520  app/resources/app.asar' | sha256sum -c
 cp "$here"/{remove.nsh,setup.nsi,times.json} .
 python3 - <<'PY'
 import json,os,pathlib
