@@ -16,25 +16,32 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: link-2026.12.22
+      TAG: link-2026.12.22-multiserver
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Download tested builds and verify exact checksums
         run: |
           set -euo pipefail
           verify_run() {
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" | jq -e --arg sha "$2" --arg branch "$3" '.head_sha==$sha and .head_branch==$branch and .event=="push" and .conclusion=="success"'
           }
-          verify_run 50808559819 4386bca2c39f58d6e75fa5fb70d83d82c13abe0d build/link-1111-conf
+          verify_run 51038933532 f23050449fb9402e36a9e44dfdd1ac48c687f2b6 build/link-1111-conf
           verify_run 50808834768 fdc097b65d9c9c8d474b8dcb5ec6992c91cb74ed build/link-windows-111
           mkdir -p release-files android-tested pc-tested
-          gh run download 50808559819 -R "$GITHUB_REPOSITORY" -n Bitchord-Link-1.11.1 -D android-tested
+          gh run download 51038933532 -R "$GITHUB_REPOSITORY" -n Bitchord-Link-1.11.1 -D android-tested
           gh run download 50808834768 -R "$GITHUB_REPOSITORY" -n LinkSetup -D pc-tested
-          echo '9f81af65fe4320edd097a4ba312917c4c439116cb5f9e9da158ea66fc9514a6e  android-tested/Bitchord-Link-arm64-v8a.apk' | sha256sum -c
+          echo '4c6f0553f77c63e06b8e89c69ef0760075a49edb077439555674652353f555ba  android-tested/Bitchord-Link-arm64-v8a.apk' | sha256sum -c
           echo '4c2ecc747cf7b2d46e78851beabc656cbed5f6d3452d773a84af02eca6be3dd7  pc-tested/BitChord-Link-1.11.0-AccountRadio-win-x64.exe' | sha256sum -c
-          cp pc-tested/BitChord-Link-1.11.0-AccountRadio-win-x64.exe release-files/BitChord-Link-Windows-x64.exe
+          mv pc-tested/BitChord-Link-1.11.0-AccountRadio-win-x64.exe base.exe
+          env -u GH_TOKEN bash windows-multi/package.sh base.exe pc-tested/BitChord-Link-1.11.0.5-MultiServer-win-x64.exe
+          cp pc-tested/BitChord-Link-1.11.0.5-MultiServer-win-x64.exe release-files/BitChord-Link-Windows-x64.exe
+          echo '5487bbb71dcedaa7bb2b41a54e2f449ad1a814e543fbf5bb1950110b76b9217c  release-files/BitChord-Link-Windows-x64.exe' | sha256sum -c
+          git archive --format=tar.gz HEAD windows-multi >release-files/source-windows-multi.tar.gz
           cp android-tested/Bitchord-Link-arm64-v8a.apk release-files/BitChord-Link-Android-arm64-v8a.apk
       - uses: actions/checkout@v4
         with:
@@ -44,7 +51,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 4386bca2c39f58d6e75fa5fb70d83d82c13abe0d
+          ref: f23050449fb9402e36a9e44dfdd1ac48c687f2b6
           path: source/android-link
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -92,23 +99,22 @@ jobs:
           cat > /tmp/link-release.md <<'NOTES'
           Independent unofficial BitChord modification / 비공식 개조판.
 
-          [Android APK](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22/BitChord-Link-Android-arm64-v8a.apk) · [Windows EXE](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22/BitChord-Link-Windows-x64.exe)
+          [Android APK](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22-multiserver/BitChord-Link-Android-arm64-v8a.apk) · [Windows EXE](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22-multiserver/BitChord-Link-Windows-x64.exe)
 
-          ## 2026-12-22 · Account Radio
-          
-          Android 1.11.1.12 ARM64 · Windows 1.11.0 기반 x64
-          
-          - 라디오와 자동재생에서 곡을 얼마나 들었는지, 건너뛰기와 반복 재생, 시간대와 최근 취향을 반영합니다. 직접 넣은 곡과 이미 정해진 대기열은 그대로 둡니다.
-          - 새로운 아티스트를 발견할 기회를 늘리고 같은 가수가 연이어 나오는 빈도를 낮췄습니다. 분석할 수 있는 음원에서는 템포와 음색도 참고합니다.
-          - 같은 YouTube Music 계정과 채널의 최근 재생 및 보관함을 추천에 반영합니다. 계정에 기록이 올라와야 다른 기기에서도 반영됩니다.
-          - 상세 청취 요약은 최근 90일 이내 최대 512건을 사용합니다. 같은 네트워크에서는 BitChord Connect, 서로 다른 네트워크에서는 개인 HTTPS WebDAV를 선택할 수 있습니다. 두 기능은 기본적으로 꺼져 있습니다. WebDAV 파일은 별도로 암호화되지 않으므로 비공개 폴더만 사용하세요.
-          - Android 15·17 에뮬레이터에서 설치와 재실행을 확인했습니다. Windows에서 설치, 시작, 네트워크 설정과 프록시 경로를 확인했습니다. 실제 계정과 기기 간 동기화는 모의 데이터로만 시험했습니다.
-          - Android는 기존 Link와 같은 서명으로 업데이트할 수 있습니다. Windows 설치 프로그램에는 Authenticode 서명이 없습니다.
+          ## 2026-12-22 · MultiServer
+
+          Android 1.11.1.19 ARM64 · Windows 1.11.0.5 x64
+
+          - 설정 → 네트워크 → WireGuard에서 여러 국가의 .conf 파일을 최대 32개까지 등록할 수 있습니다. 파일 이름으로 서버를 구분하며 같은 이름의 설정은 교체됩니다.
+          - 새 곡을 요청할 때 이전 재생 성공 기록과 시작 시간, 실패율을 비교합니다. 앱 실행 중 곡별 성공 기록을 30분간 유지합니다. 실패 시 한 요청에서 최대 3개 서버를 시도합니다.
+          - 기존 프로필과 직접 연결, 수동 프록시 및 다음 곡 미리 불러오기를 유지합니다. 개인 서버 설정은 제공하지 않습니다. 터널 전환 중 다른 요청이 끊길 수 있습니다.
+          - Android 15와 17 에뮬레이터에서 실행과 재실행을 확인했습니다. Android 17에서 기존 Link 업데이트 설치도 확인했습니다. Windows는 설치파일 내용과 모의 서버 전환을 검사했습니다. 실제 Windows 실행과 실서버 재생 속도는 확인하지 못했습니다.
+          - Windows 설치 전 앱을 종료하세요. 설치파일은 Authenticode 미서명입니다. 다운로드 후 SHA256SUMS.txt와 비교하세요.
 
           Original projects: [BitChord Android](https://github.com/kushagrasinghx/BitChord) by Kushagra Singh and contributors, [BitChord PC](https://github.com/TeamBitChord/BitChord-PC) by TeamBitChord and contributors. [WireGuard integration](https://github.com/seo-rii/morphe-patches) and [04pril](https://github.com/04pril/BitChord-Android). This release is not endorsed by the upstream developers.
 
           GPLv3. The source archives below include pinned upstream revisions, modifications and build scripts. Read SOURCE-LINK.md for build instructions and limitations. Verify downloads using SHA256SUMS.txt. Report Link issues to this fork; never upload personal keys or proxy credentials.
           NOTES
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitChord Link · Android 1.11.1.12 / Windows 1.11.0" --notes-file /tmp/link-release.md --draft release-files/*
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitChord Link · MultiServer · Android 1.11.1.19 / Windows 1.11.0.5" --notes-file /tmp/link-release.md --draft release-files/*
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
