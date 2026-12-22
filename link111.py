@@ -1460,3 +1460,224 @@ edit(p,'class PlaybackRouteMemoryTest {','''class PlaybackRouteMemoryTest {
         }
     }
 ''')
+
+# Route- and account-scoped playback, bounded prefetch, privacy.
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    private val inFlight = ConcurrentHashMap<String, Deferred<Stream>>()','''    private data class ScopeStamp(val session: Int, val route: String, val ceiling: Int, val premium: Boolean, val epoch: Long)
+    private data class Flight(val id: String, val stamp: ScopeStamp)
+    private val epoch = java.util.concurrent.atomic.AtomicLong()
+    private fun stamp() = ScopeStamp(InnerTubeXResolver.sessionGeneration.value,
+        YouTubeAddressFamily.networkKey(), maxKbps(), premiumAudio(), epoch.get())
+    private val inFlight = ConcurrentHashMap<Flight, Deferred<Stream>>()''')
+edit(p,'!inFlight.containsKey(active)','inFlight.keys.none { it.id == active }')
+edit(p,'inFlight.keys.any { it != id }','inFlight.keys.any { it.id != id }')
+edit(p,'    fun forgetResolved() {','''    fun forgetResolved() {
+        epoch.incrementAndGet()''')
+edit(p,'private class Resolved(val url: String, val at: Long)','private class Resolved(val url: String, val at: Long, val scope: ScopeStamp)')
+edit(p,'?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }','?.takeIf { it.scope == stamp() && MonotonicClock.nowMs() - it.at < URL_TTL_MS }')
+edit(p,'        inFlight[videoId]?.let { return it.await() }','''        val key = Flight(videoId, stamp())
+        inFlight[key]?.let { return it.await() }''')
+edit(p,'            val session = InnerTubeXResolver.sessionGeneration.value\n            resolveUncached','            resolveUncached')
+edit(p,'if (session == InnerTubeXResolver.sessionGeneration.value) {','if (key.stamp == stamp()) {')
+edit(p,'remember(videoId, resolved.url)','remember(videoId, resolved.url, key.stamp)')
+edit(p,'inFlight.putIfAbsent(videoId, walk)','inFlight.putIfAbsent(key, walk)')
+edit(p,'walk.invokeOnCompletion { inFlight.remove(videoId, walk) }','walk.invokeOnCompletion { inFlight.remove(key, walk) }')
+edit(p,'private fun remember(videoId: String, url: String)','private fun remember(videoId: String, url: String, scope: ScopeStamp)')
+edit(p,'Resolved(url, MonotonicClock.nowMs())','Resolved(url, MonotonicClock.nowMs(), scope)')
+edit(p,'fun ownerOf(url: String): String? = recent.entries.firstOrNull { it.value.url == url }?.key','''fun ownerOf(url: String): String? = recent.entries.firstOrNull { it.value.url == url && it.value.scope == stamp() }?.key
+
+    class Renewal internal constructor(val url: String, internal val commit: () -> Unit)
+    private val recovering = java.util.concurrent.atomic.AtomicInteger()
+    fun recoveringAudio(): Boolean = recovering.get() > 0''')
+edit(p,'suspend fun renewRange(id: String, old: String): String? {','suspend fun renewRange(id: String, old: String): Renewal? {')
+edit(p,'''        val generation = InnerTubeXResolver.sessionGeneration.value
+        val fresh = innerTubeXStream(id, escalateToUpload = false)?.url ?: return null
+        if (generation != InnerTubeXResolver.sessionGeneration.value || playingId != id ||
+            !RangeIdentity.same(old, fresh)) return null
+        return fresh''','''        val generation = stamp()
+        recovering.incrementAndGet()
+        val fresh = try {
+            timed("$id range renewal") { innerTubeXStream(id, escalateToUpload = false) }?.url ?: return null
+        } finally { recovering.decrementAndGet() }
+        if (generation != stamp() || playingId != id || !RangeIdentity.same(old, fresh)) return null
+        return Renewal(fresh) {
+            if (generation == stamp() && playingId == id) {
+                recent.putIfAbsent(id, Resolved(fresh, MonotonicClock.nowMs(), generation))
+            }
+        }''')
+edit(p,'return startupBackoff.allowed(id) &&','return !recoveringAudio() && startupBackoff.allowed(id) &&')
+edit(p,'    ): Stream = extractionGate.withLock {\n        withContext(Dispatchers.IO) {\n            val waited','''    ): Stream {
+        val queued = MonotonicClock.nowMs()
+        if (videoId != playingId) {
+            for (i in 0 until 12) {
+                if (playingId == videoId || (!recoveringAudio() && inFlight.keys.none { it.id == playingId })) break
+                delay(100L)
+            }
+        }
+        return extractionGate.withLock {
+        withContext(Dispatchers.IO) {
+            TrackLog.d(TAG, "TIMING $videoId extractor wait: ${MonotonicClock.nowMs()-queued}ms")
+            val waited''')
+edit(p,'    /** What a picture NewPipe found','    }\n\n    /** What a picture NewPipe found')
+edit(p,'            extractor.fetchPage()\n            val candidates = extractor.audioStreams','''            runInterruptible { extractor.fetchPage() }
+            val candidates = extractor.audioStreams''')
+edit(p,'                    response.code in REFUSAL_CODES -> Probe.REFUSED','''                    response.code in REFUSAL_CODES || response.code == 416 -> Probe.REFUSED
+                    response.code == 206 && !RangeIdentity.validRange(response.header("Content-Range"),start,length) -> Probe.REFUSED''')
+edit(p,'response.code !in 200..299 && response.code != 416','response.code !in 200..299')
+edit(p,'${request.httpMethod()} ${request.url()}','${request.httpMethod()} ${request.url().substringBefore(\'?\')}',-1)
+edit(s/'innertube/RangeIdentity.kt','internal object RangeIdentity {','''internal object RangeIdentity {
+    // Missing headers are inconclusive. Reject contradictory offsets and lengths.
+    fun validRange(header: String?, start: Long, size: Long?): Boolean {
+        if (header == null) return true
+        val value = header.trim()
+        if (!value.startsWith("bytes ", ignoreCase=true)) return false
+        val first = value.substringAfter(' ').substringBefore('-').toLongOrNull() ?: return false
+        val last = value.substringAfter('-').substringBefore('/').toLongOrNull() ?: return false
+        val total = value.substringAfter('/', "")
+        if (first != start || last < first || (size != null && last >= size)) return false
+        if (total == "*") return true
+        val count = total.toLongOrNull() ?: return false
+        return count > last && (size == null || count == size)
+    }
+''')
+p=d/'playback/ChunkedDataSource.kt'
+edit(p,'Uri.parse(replacement)','Uri.parse(replacement.url)')
+edit(p,'mediaHeadersFor(replacement)','mediaHeadersFor(replacement.url)')
+edit(p,'rangeBytesFor(replacement)','rangeBytesFor(replacement.url)')
+edit(p,'                        return openChunk()','''                        openChunk()
+                        replacement.commit()
+                        return''')
+p=d/'playback/AudioCache.kt'
+edit(p,'    fun prefetchQueue(upcoming: List<Upcoming>) {','''    private suspend fun awaitPreload(id: String): Boolean {
+        // Queue changes cancel this coroutine. Recheck after a tap or a temporary refusal.
+        var wait = 200L
+        repeat(22) {
+            if (StreamResolver.canPreload(id)) return true
+            delay(wait)
+            wait = (wait * 2).coerceAtMost(2000L)
+        }
+        return StreamResolver.canPreload(id)
+    }
+    fun prefetchQueue(upcoming: List<Upcoming>) {''')
+edit(p,'if (warmed == null && !StreamResolver.canPreload(next)) return@launch\n                        fetch(next, 0, PRELOAD_BYTES)','''if (!awaitPreload(next)) return@launch
+                        val limited = AppSettings.meteredConnection.value != false
+                        fetch(next, 0, if (limited) PRELOAD_BYTES / 4 else PRELOAD_BYTES)''')
+edit(p,'if (warmed != null || StreamResolver.canPreload(next)) fetchWhole(next)','''if (AppSettings.meteredConnection.value == false && awaitPreload(next)) fetchWhole(next)''')
+edit(p,'if (!StreamResolver.canPreload(id)) continue','if (!awaitPreload(id)) continue')
+edit(p,'            if (pendingQueue.firstOrNull() != videoId) {','''            if (AppSettings.meteredConnection.value != false || !awaitPreload(videoId)) return
+            if (pendingQueue.firstOrNull() != videoId) {''')
+edit(p,'        while (position < total) {\n            // Checked per chunk','''        while (position < total) {
+            if (AppSettings.meteredConnection.value != false || !StreamResolver.canPreload(videoId)) return false
+            // Checked per chunk''')
+edit(d/'data/innertube/potoken/PoTokenWebView.kt','"botguardResponse: $botguardResponse"','"Botguard response received"')
+edit(s/'TrackLog.kt','private val REDACTIONS = listOf(',r'''private val REDACTIONS = listOf(
+    Regex("""(?i)((?:botguardResponse|integrityToken|poToken|proxy-authorization|x-goog-visitor-id)\s*[:=]\s*)[^\r\n]+"""),
+    Regex("""(?i)([?&](?:expire|ip|ei|spc|sparams|visitorData|cpn|t)=)[^&\s]+"""),''')
+edit(d/'proxy/AppWireGuard.kt','            NativeTunnel.validate(profile)','''            // Native Start parses and validates this exact profile before opening a tunnel.
+            // Import-time validation is retained.''')
+p=d/'playback/LinkAccount.kt'
+edit(p,'    private var loading:Job?=null','''    private var loading:Job?=null
+    private var owner:String?=null
+    @Synchronized fun sessionChanged(store:com.music.bitchord.auth.AuthStore) {
+        loading?.cancel()
+        loading=null
+        owner=null
+        cache=null
+        selectProfile(store)
+    }
+    private lateinit var folder:java.io.File
+    private fun selectProfile(store:com.music.bitchord.auth.AuthStore) {
+        val name=listOf(store.activeAccountId.orEmpty(),store.activeProfileId.orEmpty()).joinToString("|")
+        val key=java.security.MessageDigest.getInstance("SHA-256").digest(name.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val legacy=prefs.getString("radioOwner",null)
+        if(legacy==null) prefs.edit().putString("radioOwner",key).apply()
+        val fileName=if(legacy==null || legacy==key) "link-radio-v2" else "link-radio-v2-"+key
+        LinkTaste.start(java.io.File(folder,fileName))
+    }''')
+edit(p,'        loading?.takeIf { it.isActive }?.let { return it }','''        if(owner==id) loading?.takeIf { it.isActive }?.let { return it }
+        loading?.cancel()
+        owner=id''')
+edit(p,'        val current=cache?.takeIf { it.identity==Innertube.identity','''        if (id != Innertube.identity) return pool.take(limit)
+        val current=cache?.takeIf { it.identity==id''')
+edit(p,'fun start(context:android.content.Context){','fun start(context:android.content.Context,store:com.music.bitchord.auth.AuthStore){')
+edit(p,'        if(target().isNotEmpty()', '''        folder=context.noBackupFilesDir
+        selectProfile(store)
+        if(target().isNotEmpty()''')
+edit(p,'            while(isActive && key==target()){','''            var failures=0
+            while(isActive && key==target()){''')
+edit(p,'                delay(60000L)','''                failures=if(result.isSuccess) 0 else (failures+1).coerceAtMost(4)
+                delay(60_000L * (1L shl failures))''')
+edit(p,'        val url=key.substringAfter','''        val profile=LinkTaste.profile()
+        val url=key.substringAfter''')
+edit(p,'        val merged=LinkTaste.exchange(remote).second','        val merged=LinkTaste.exchange(remote,profile).second')
+edit(p,'        client.newCall(put.build())','        check(profile==LinkTaste.profile())\n        client.newCall(put.build())')
+edit(d/'BitChordApplication.kt','        com.music.bitchord.playback.LinkTaste.start(java.io.File(noBackupFilesDir, "link-radio-v2"))','')
+edit(d/'BitChordApplication.kt','LinkAccount.start(this)','LinkAccount.start(this,authStore)')
+edit(d/'ui/MainViewModel.kt','StreamResolver.onSessionChanged()','StreamResolver.onSessionChanged()\n        com.music.bitchord.playback.LinkAccount.sessionChanged(authStore)',-1)
+p=d/'playback/LinkTaste.kt'
+edit(p,'private val log = mutableListOf<Event>()','private var log = mutableListOf<Event>()')
+edit(p,'        if (file!=null) return\n        file=path','''        if (file==path) return
+        file=path
+        pulse=LinkPulse()
+        val destination=mutableListOf<Event>()
+        log=destination''')
+edit(p,'log.addAll(rows.take(512-log.size))','destination.addAll(rows.take(512-destination.size))')
+edit(p,'        file?.let { path -> io.execute {','''        val source=log
+        file?.let { path -> io.execute {''')
+edit(p,'val copy=synchronized(this) { log.toList() }','val copy=synchronized(this) { source.toList() }')
+edit(p,'    fun exchange(rows:String): Pair<String,String> {','''    @Synchronized fun profile(): File? = file
+    fun exchange(rows:String, expected:File?=profile()): Pair<String,String> {''')
+edit(p,'        val merged=synchronized(this) {','''        val merged=synchronized(this) {
+            check(file==expected)''')
+edit(p,'"クラシック")','"クラシック","ボカロ","ボーカロイド","アニソン","シティポップ","ジャズ","ロック","バラード","ピアノ","アコースティック")')
+edit(p,'        return styles.firstOrNull { text.contains(it) }?.replace("-","")?.hashCode() ?: 0','''        val style=styles.firstOrNull { text.contains(it) } ?: return 0
+        return when(style) {
+            "ボカロ","ボーカロイド" -> "vocaloid"
+            "ジャズ","재즈" -> "jazz"
+            "ロック" -> "rock"
+            "バラード","발라드" -> "ballad"
+            "ピアノ" -> "piano"
+            "アコースティック" -> "acoustic"
+            else -> style.replace("-","")
+        }.hashCode()''')
+p=d/'playback/PlaybackService.kt'
+edit(p,'        LinkTaste.start(java.io.File(noBackupFilesDir, "link-radio-v2"))','')
+edit(p,'        private fun linkClock(','''        private var failedListen:String?=null
+        private fun linkClock(''')
+edit(p,'        override fun onPlayerError(error: PlaybackException) {','''        override fun onPlayerError(error: PlaybackException) {
+            failedListen=player?.currentMediaItem?.mediaId''')
+edit(p,'                    LinkTaste.observe(it.toSong(), completed, heard, trackAnalyzer.analysisFor(it.mediaId).bpm, sample)','''                    if (failedListen != it.mediaId || completed) {
+                        LinkTaste.observe(it.toSong(), completed, heard, trackAnalyzer.analysisFor(it.mediaId).bpm, sample)
+                    }
+                    failedListen=null''')
+p=P('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/PlaybackRouteMemoryTest.kt')
+edit(p,'class PlaybackRouteMemoryTest {','''class PlaybackRouteMemoryTest {
+    @Test fun verifyOffsetAndLength() {
+        assertTrue(RangeIdentity.validRange("bytes 1048576-2097151/2563997",1048576L,2563997L))
+        assertFalse(RangeIdentity.validRange("bytes 0-1048575/2563997",1048576L,2563997L))
+        assertFalse(RangeIdentity.validRange("bytes 1048576-2097151/2563998",1048576L,2563997L))
+        assertFalse(RangeIdentity.validRange("bytes 100-10/200",100L,200L))
+    }
+    @Test fun hideIntegrityMaterial() {
+        for (key in listOf("botguardResponse","integrityToken","poToken","Proxy-Authorization")) {
+            assertFalse(com.music.bitchord.data.redactSensitive("$key: synthetic-value").contains("synthetic-value"))
+        }
+    }
+''')
+# Keep the existing WebDAV file for the original owner. Other profiles must
+# never merge device-local training into the owner's pre-existing WebDAV file.
+p=d/'playback/LinkAccount.kt'
+edit(p,'        val url=key.substringAfter("\\n")+"/bitchord-link-taste-v2.txt"','''        val suffix=profile?.name?.removePrefix("link-radio-v2").orEmpty()
+        val url=key.substringAfter("\\n")+"/bitchord-link-taste-v2"+suffix+".txt"''')
+p=s/'innertube/StreamResolver.kt'
+edit(p,'                recent.putIfAbsent(id, Resolved(fresh, MonotonicClock.nowMs(), generation))','''                val cached=recent[id]
+                if (cached != null && cached.scope != generation) recent.remove(id,cached)
+                if (recent.size < MAX_REMEMBERED) recent.putIfAbsent(id, Resolved(fresh, MonotonicClock.nowMs(), generation))''')
+t=p.read_text()
+start=t.index('        withContext(Dispatchers.IO) {', t.index('        return extractionGate.withLock {', t.index('    private suspend fun extractStream(')))
+end=t.index('    /** What a picture NewPipe found',start)
+block=t[start:end].rstrip()
+assert block.endswith('    }\n\n    }')
+block=block[:-len('    }\n\n    }')].rstrip()
+p.write_text(t[:start]+'\n'.join('    '+line for line in block.splitlines())+'\n        }\n    }\n\n'+t[end:])
