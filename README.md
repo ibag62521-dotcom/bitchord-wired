@@ -8,12 +8,16 @@ BitChord Link는 앱 내부 네트워크 설정과 연결 안정성을 개선하
 
 | 플랫폼 | 최신 테스트 빌드 | 설치 |
 | --- | --- | --- |
-| Android (ARM64) | 1.11.1.8 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.20/BitChord-Link-Android-arm64-v8a.apk) |
-| Windows 11 (x64) | 1.11.0 Link · 기반 BitChord PC 1.11 | [ZIP 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.20/BitChord-Link-Windows-x64.zip) |
+| Android (ARM64) | 1.11.1.12 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Android-arm64-v8a.apk) |
+| Windows 11 (x64) | 1.11.0 Account Radio · 기반 BitChord PC 1.11 | [EXE 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Windows-x64.exe) |
 
 [전체 릴리스 / 이전 버전](https://github.com/ibag62521-dotcom/bitchord-wired/releases) · [다운로드 안내](https://ibag62521-dotcom.github.io/bitchord-wired/) · [변경 기록](CHANGELOG-LINK.md) · [소스와 라이선스](SOURCE-LINK.md)
 
-Android는 ARM64 기기용 APK입니다. 이전 Link 설치와 서명이 같을 때 업데이트할 수 있습니다. Windows는 ZIP 압축을 먼저 풀고 설치 프로그램을 실행하세요. Windows 설치 프로그램은 Authenticode 서명이 없습니다. 보안 경고를 무시하거나 보호 기능을 해제하지 마세요. 해시가 일치하는지 확인하고 평가 후 사용하세요. 실기기 및 실제 계정 로그인·VPN 서버 연결은 모든 경우에 테스트되지 않았습니다.
+Android는 ARM64 기기용 APK입니다. 이전 Link 설치와 서명이 같을 때 업데이트할 수 있습니다. Windows는 앱을 종료한 뒤 EXE를 실행하세요. Windows 설치 프로그램은 Authenticode 서명이 없습니다. 보안 경고를 무시하거나 보호 기능을 해제하지 마세요. 해시가 일치하는지 확인하고 평가 후 사용하세요. 실기기 및 실제 계정 로그인·VPN 서버 연결은 모든 경우에 테스트되지 않았습니다.
+
+## Account Radio 업데이트
+
+같은 YouTube Music 계정의 최근 재생과 보관함을 라디오와 자동재생에 반영합니다. 더 자세한 청취 요약은 Connect 또는 개인 WebDAV로 공유할 수 있습니다. [최신 업데이트 내역과 해시](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest)
 
 ## Link 변경 사항
 
