@@ -1486,7 +1486,7 @@ edit(p,'private fun remember(videoId: String, url: String)','private fun remembe
 edit(p,'Resolved(url, MonotonicClock.nowMs())','Resolved(url, MonotonicClock.nowMs(), scope)')
 edit(p,'fun ownerOf(url: String): String? = recent.entries.firstOrNull { it.value.url == url }?.key','''fun ownerOf(url: String): String? = recent.entries.firstOrNull { it.value.url == url && it.value.scope == stamp() }?.key
 
-    class Renewal internal constructor(val url: String, internal val commit: () -> Unit)
+    class Renewal internal constructor(val url: String, private val onOpened: () -> Unit) { fun commit() = onOpened() }
     private val recovering = java.util.concurrent.atomic.AtomicInteger()
     fun recoveringAudio(): Boolean = recovering.get() > 0''')
 edit(p,'suspend fun renewRange(id: String, old: String): String? {','suspend fun renewRange(id: String, old: String): Renewal? {')
