@@ -40,6 +40,37 @@ def main() -> None:
     original = tun_source.read_text(encoding="utf-8")
     if original.count(ANCHOR) != 1:
         raise SystemExit("WireGuard netstack changed; review the receive-window patch")
+    # Detached gVisor callbacks can outlive RemoveNotify. Never close the
+    # data channel under an active sender. Wake both sides before teardown.
+    changes = [
+        ('"syscall"', '"sync"\n\t"syscall"'),
+        ('type netTun struct {', 'type netTun struct {\n\tstopOnce sync.Once\n\tdone chan struct{}'),
+        ('incomingPacket: make(chan *buffer.View),', 'incomingPacket: make(chan *buffer.View),\n\t\tdone: make(chan struct{}),'),
+        ('''view, ok := <-tun.incomingPacket
+	if !ok {
+		return 0, os.ErrClosed
+	}''', '''var view *buffer.View
+	select {
+	case <-tun.done:
+		return 0, os.ErrClosed
+	case view = <-tun.incomingPacket:
+	}'''),
+        ('tun.incomingPacket <- view', '''select {
+	case tun.incomingPacket <- view:
+	case <-tun.done:
+		view.Release()
+	}'''),
+        ('func (tun *netTun) Close() error {', '''func (tun *netTun) Close() error {
+	tun.stopOnce.Do(func() {
+	close(tun.done)'''),
+        ('''if tun.incomingPacket != nil {
+		close(tun.incomingPacket)
+	}''', '})'),
+    ]
+    for before, after in changes:
+        if original.count(before) != 1:
+            raise SystemExit("WireGuard lifecycle source changed; review shutdown patch")
+        original = original.replace(before, after)
     formatted = subprocess.check_output(
         ["gofmt"], input=original.replace(ANCHOR, TUNING + ANCHOR), text=True,
     )

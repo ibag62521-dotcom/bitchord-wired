@@ -216,7 +216,16 @@ jobs:
         with:
           go-version: '1.26.10'
           cache: false
-      - run: cd native/wireguard && go test -v -count=1 .
+      - uses: actions/checkout@v4
+        with:
+          path: link
+          persist-credentials: false
+      - name: Test the same netstack patch as the APK
+        run: |
+          python3 link/.github/scripts/tune-wireguard-tcp.py native/wireguard "$RUNNER_TEMP/netstack-test"
+          cd native/wireguard
+          go test -v -count=1 .
+          go test -race -count=10 -run '^TestMemoryConcurrentTrafficAndLifecycle$' .
 
   launch:
     needs: android
@@ -270,7 +279,12 @@ jobs:
             timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -35 /tmp/emulog; exit 1; }
             adb shell input keyevent 82
             adb shell getprop ro.product.cpu.abilist
-            timeout 80 adb install Bitchord-Link-arm64-v8a.apk
+            curl -fsSL --retry 3 https://github.com/ibag62521-dotcom/bitchord-wired/releases/download/link-2026.12.22/BitChord-Link-Android-arm64-v8a.apk -o previous.apk
+            echo "9f81af65fe4320edd097a4ba312917c4c439116cb5f9e9da158ea66fc9514a6e  previous.apk" | sha256sum -c
+            timeout 80 adb install previous.apk
+            adb shell dumpsys package com.dev.bitchord | grep 'versionCode=1010012 '
+            timeout 80 adb install -r Bitchord-Link-arm64-v8a.apk
+            adb shell dumpsys package com.dev.bitchord | grep "versionCode=$((1010000 + GITHUB_RUN_NUMBER)) "
             adb shell cmd locale set-app-locales com.dev.bitchord --locales ko-KR || true
             adb shell wm size 1440x3120
             adb shell wm density 560
@@ -290,4 +304,4 @@ jobs:
             adb shell pidof com.dev.bitchord
             adb shell dumpsys activity activities | grep -i resumed | grep com.dev.bitchord
             adb shell uiautomator dump /sdcard/window.xml
-            ! adb shell cat /sdcard/window.xml | grep -q 'Bitchord Link 시작 오류' 
+            ! adb shell cat /sdcard/window.xml | grep -q 'Bitchord Link 시작 오류'
