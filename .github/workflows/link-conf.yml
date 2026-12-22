@@ -199,6 +199,42 @@ jobs:
               results=[ET.parse(p).getroot() for p in glob.glob(module+'/build/test-results/*/TEST-*.xml')]
               print(module,{k:sum(int(r.get(k,0)) for r in results) for k in ('tests','failures','errors','skipped')})
           PY
+      - name: Encrypt installer for private delivery
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/delivery-cert.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIDMTCCAhmgAwIBAgIUaSZx912HFLstk1iFBx1bDMRAySwwDQYJKoZIhvcNAQEL
+          BQAwKDEmMCQGA1UEAwwdQml0Q2hvcmQgUHJpdmF0ZSBBUEsgVHJhbnNmZXIwHhcN
+          MjYxMjIyMTY1MDI1WhcNMjYxMjI1MTY1MDI1WjAoMSYwJAYDVQQDDB1CaXRDaG9y
+          ZCBQcml2YXRlIEFQSyBUcmFuc2ZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCC
+          AQoCggEBALnhA3fCMJAOr2V40vF43o8Bq/+fEmz+7emxhOcmxaraVSZizvjakKqH
+          xos8UO4rO5g4iijWbSYmXTfiGi/0iiCWcezCaKdlFKtGXTbe65bbVBTlkBaGj8jM
+          +TUEW89QMZ9BHF98RGtEVlX2MWnOmDMIpBnXfjdDSz+cOifsy2xJ3GsnVPtTyAU5
+          S8UZfj37v/MzKjpoX1D9MC0dNl0O/zskJU5LafRdcvW14HwyXr0ZP+alC/JbNnOw
+          qQzVKGmQQ0pX4zYwCK26vr0aSl2tBEdOMHs7Wsk+WeBgazU4U08zT4KB6t4GrmdR
+          YWOJZ/LR5sp3JNu/0bItT6KtfYS5GMMCAwEAAaNTMFEwHQYDVR0OBBYEFM/9F+qB
+          w3lxXqSruCmptMnaSxF4MB8GA1UdIwQYMBaAFM/9F+qBw3lxXqSruCmptMnaSxF4
+          MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAI3c4Frdj8Vt5UdW
+          B15AXdHQ5iUN0yTh60R7gB6WH8rysMrzVxFR5NJMH4H7M2w5wsKetq5gbbsQitJw
+          4rMOlFrmymBy88zFiR3fE0mozTK+ogPAgvX1f7Akb9FWJqwzHwSG0hOfP/ju70Jc
+          MxqgqC/PzSQ1JDeU6xR5h8Vtf6ekoCIJ5aZGPEI8pey+lxxAdOunBQQ7AG0A+N2N
+          f6uVkbb1qz3FcdSZ1qJHc65X3gw3wSy9+iNyzgTmpUoB3Al1QPUjn8xML0O0HAz3
+          rNhcHq4LI8+yksvg94AY811kha167aEygTAhCnXfkL+V693ot4MkVCJEBAoj7YXE
+          hb/pxtk=
+          -----END CERTIFICATE-----
+          CERT
+          mkdir -p encrypted-delivery
+          tar -C private-download -cf "$RUNNER_TEMP/delivery.tar" Bitchord-Link-arm64-v8a.apk SHA256SUMS.txt
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/delivery.tar" -outform DER -out encrypted-delivery/installer.cms "$RUNNER_TEMP/delivery-cert.pem"
+          rm -f "$RUNNER_TEMP/delivery.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: private-encrypted-link-apk
+          path: encrypted-delivery/installer.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
   wireguard-tests:
     runs-on: ubuntu-latest
     steps:
