@@ -1258,3 +1258,21 @@ edit(p,'class PlaybackRouteMemoryTest {','''class PlaybackRouteMemoryTest {
         assertFalse(b.challenge(java.net.SocketTimeoutException()) { it === challenge })
     }
 ''')
+
+# Bound the scheduling window for simultaneous lossless candidates.
+edit(d/'data/sources/SourceResolver.kt','                // Anything that crossed the line while that one was being waited\n                // on is already sitting there. Folding those in costs no time at\n                // all and is what lets rank break a tie between two sources that\n                // both answered quickly.\n','''                // Give near-simultaneous Lossless candidates a single short
+                // scheduling window. No wait on a miss, a sole source or a
+                // deadline-bound call.
+                if (request == StreamRequest.Lossless && !waitForAll && until == null &&
+                    running.size > 1 && first.await().second != null &&
+                    running.none { it !== first && it.isCompleted }
+                ) {
+                    withTimeoutOrNull(8L) {
+                        select<Unit> {
+                            running.filter { it !== first }.forEach { other ->
+                                other.onAwait { Unit }
+                            }
+                        }
+                    }
+                }
+''')
