@@ -1276,3 +1276,187 @@ edit(d/'data/sources/SourceResolver.kt','                // Anything that crosse
                     }
                 }
 ''')
+
+# Validate fallback media, overlap work only after a refused current-track probe.
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    fun canPreload(id: String) = startupBackoff.allowed(id)', '''    @Volatile private var playingId: String? = null
+    fun selectPlayback(id: String?) { playingId = id }
+    private val racing = java.util.concurrent.atomic.AtomicBoolean()
+    fun canPreload(id: String): Boolean {
+        val active = playingId
+        return startupBackoff.allowed(id) &&
+            (active == null || active == id || !inFlight.containsKey(active))
+    }''')
+edit(p,'        playRefusedUpload: Boolean = false,','''        playRefusedUpload: Boolean = false,
+        refused: (() -> Unit)? = null,''')
+edit(p,'                skip += found.profileId','''                if (verdict == Probe.REFUSED) refused?.invoke()
+                skip += found.profileId''')
+edit(p,'    ): Stream? {\n        val known = UploadedTracks.contains(videoId)','''        refused: (() -> Unit)? = null,
+    ): Stream? {
+        val known = UploadedTracks.contains(videoId)''')
+edit(p,'        return innerTubeXStream(videoId, maxKbps, requireM4a)\n','''        return innerTubeXStream(videoId, maxKbps, requireM4a, refused = refused)
+''')
+t=p.read_text()
+i=t.index('            timed("$videoId InnerTubeX")')
+j=t.index('        } catch (e: CancellationException)',i)
+p.write_text(t[:i]+'''            playbackStream(videoId)
+'''+t[j:])
+edit(p,'    private suspend fun resolveUncached(videoId: String): Stream {','''    private class RangeDenied : IOException("Media range refused")
+    private suspend fun checkedFallback(id: String): Stream {
+        val stream = timed("$id newPipeStream") { newPipeStream(id, ::pickForQuality) }
+        val uri = stream.url.toHttpUrlOrNull() ?: return stream
+        if (!uri.host.endsWith(".googlevideo.com") || isLiveUrl(stream.url)) return stream
+        val check = timed("$id fallback range") {
+            runInterruptible(Dispatchers.IO) { probe(stream.url) }
+        }
+        if (check == Probe.REFUSED) {
+            startupBackoff.pause(id)
+            throw RangeDenied()
+        }
+        // Keep existing handling for transient probe failure and small files.
+        return stream
+    }
+
+    private suspend fun playbackStream(id: String): Stream {
+        val refusal = kotlinx.coroutines.CompletableDeferred<Unit>()
+        suspend fun primary(): Stream? {
+            val found = timed("$id InnerTubeX") {
+                innerTubeXStreamAllowingUploads(id, refused = { refusal.complete(Unit) })
+            } ?: return null
+            return if (isLiveUrl(found.url)) liveHlsStream(id) ?: found else found
+        }
+        suspend fun fallback(): Stream = try {
+            checkedFallback(id)
+        } catch (e: RangeDenied) {
+            // One new, probed primary candidate before returning to service recovery.
+            if (playingId != id) throw e
+            innerTubeXStream(id, escalateToUpload = false) ?: throw e
+        }
+        if (playingId != id || premiumAudio() || UploadedTracks.contains(id)) {
+            primary()?.let { return it }
+            if (playingId != id && !canPreload(id)) throw IOException("Deferred background resolution")
+            return fallback()
+        }
+        val first = resolverScope.async(TrackLog.about(id)) { primary() }
+        var second: Deferred<Result<Stream>>? = null
+        try {
+            val refused = select<Boolean> {
+                first.onJoin { false }
+                refusal.onAwait { true }
+            }
+            if (!refused || first.isCompleted || playingId != id || extractionGate.isLocked ||
+                !racing.compareAndSet(false, true)) return first.await() ?: fallback()
+            val other = resolverScope.async(TrackLog.about(id)) {
+                try { Result.success(checkedFallback(id)) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Result.failure<Stream>(e) }
+            }
+            other.invokeOnCompletion { racing.set(false) }
+            second = other
+            val primaryFirst = select<Boolean> {
+                first.onJoin { true }
+                other.onJoin { false }
+            }
+            if (primaryFirst) first.await()?.let { return it }
+            val result = other.await()
+            result.getOrNull()?.let { return it }
+            first.await()?.let { return it }
+            if (result.exceptionOrNull() is RangeDenied && playingId == id) {
+                innerTubeXStream(id, escalateToUpload = false)?.let { return it }
+            }
+            return result.getOrThrow()
+        } finally {
+            first.cancel()
+            second?.cancel()
+        }
+    }
+
+    fun ownerOf(url: String): String? = recent.entries.firstOrNull { it.value.url == url }?.key
+
+    suspend fun renewRange(id: String, old: String): String? {
+        if (playingId != id || UploadedTracks.contains(id)) return null
+        val generation = InnerTubeXResolver.sessionGeneration.value
+        val fresh = innerTubeXStream(id, escalateToUpload = false)?.url ?: return null
+        if (generation != InnerTubeXResolver.sessionGeneration.value || playingId != id ||
+            !RangeIdentity.same(old, fresh)) return null
+        return fresh
+    }
+
+    private suspend fun resolveUncached(videoId: String): Stream {''')
+(s/'innertube/RangeIdentity.kt').write_text('''package com.music.bitchord.data.innertube
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+internal object RangeIdentity {
+    fun same(old: String, fresh: String): Boolean {
+        if (old == fresh) return false
+        val a = old.toHttpUrlOrNull() ?: return false
+        val b = fresh.toHttpUrlOrNull() ?: return false
+        if (listOf(a, b).any { !it.isHttps || !it.host.endsWith(".googlevideo.com") ||
+                it.encodedPath != "/videoplayback" }) return false
+        return a.queryParameter("mime")?.startsWith("audio/") == true &&
+            listOf("id", "itag", "clen", "lmt", "mime").all { key ->
+                val v = a.queryParameterValues(key)
+                v.size == 1 && !v.first().isNullOrBlank() && v == b.queryParameterValues(key)
+            }
+    }
+}
+''')
+p=d/'playback/PlaybackService.kt'
+edit(p,'        TrackLog.d(\n            "BitChord",\n            "TIMING track selected:', '''        StreamResolver.selectPlayback(mediaItem?.localConfiguration?.uri?.getQueryParameter("v") ?: mediaItem?.mediaId)
+        TrackLog.d(
+            "BitChord",
+            "TIMING track selected:'''.replace('mediaItem?.localConfiguration?.uri?.getQueryParameter("v")','mediaItem?.localConfiguration?.uri?.takeIf { it.isHierarchical }?.getQueryParameter("v")'))
+edit(p,'            if (loadErrorInfo.exception is ManifestSourceRequired', '''            if (generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }.take(8)
+                    .any { it is ChunkedDataSource.RefusedRange }) return C.TIME_UNSET
+            if (loadErrorInfo.exception is ManifestSourceRequired''')
+p=d/'playback/ChunkedDataSource.kt'
+edit(p,'    private var baseSpec: DataSpec? = null','''    class RefusedRange(cause: Throwable) : java.io.IOException("Audio range refused", cause)
+    private var renewed = false
+    private var baseSpec: DataSpec? = null''')
+edit(p,'        baseSpec = dataSpec','''        renewed = false
+        baseSpec = dataSpec''')
+edit(p,'            upstream.open(spec)\n        } catch (e: Exception) {','''            upstream.open(spec)
+        } catch (e: Exception) {
+            if (e is HttpDataSource.InvalidResponseCodeException && e.responseCode == 403 &&
+                position > 0 && spec.uri.host?.endsWith(".googlevideo.com") == true &&
+                spec.uri.getQueryParameter("mime")?.startsWith("audio/") == true) {
+                val old = spec.uri.toString()
+                val owner = StreamResolver.ownerOf(old)
+                report(spec, e)
+                try { upstream.close() } catch (_: java.io.IOException) {}
+                if (!renewed && owner != null) {
+                    renewed = true
+                    val replacement = try {
+                        kotlinx.coroutines.runBlocking {
+                            kotlinx.coroutines.withTimeoutOrNull(3500L) {
+                                StreamResolver.renewRange(owner, old)
+                            }
+                        }
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException()
+                    } catch (_: Exception) { null }
+                    if (replacement != null) {
+                        baseSpec = requireNotNull(baseSpec).buildUpon().setUri(Uri.parse(replacement))
+                            .setHttpRequestHeaders(StreamResolver.mediaHeadersFor(replacement)).build()
+                        rangeBytes = minOf(chunkBytes, PlayerClient.rangeBytesFor(replacement))
+                        TrackLog.d(TAG, "Retrying verified audio range at $position")
+                        return openChunk()
+                    }
+                }
+                throw RefusedRange(e)
+            }''')
+p=P('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/PlaybackRouteMemoryTest.kt')
+edit(p,'class PlaybackRouteMemoryTest {','''class PlaybackRouteMemoryTest {
+    @Test fun rangeRenewalRequiresTheSameRendition() {
+        val old = "https://a.googlevideo.com/videoplayback?id=AB&itag=251&clen=2563997&lmt=10&mime=audio%2Fwebm&sig=old"
+        val fresh = old.replace("sig=old", "sig=new")
+        assertTrue(RangeIdentity.same(old, fresh))
+        assertFalse(RangeIdentity.same(old, old))
+        assertFalse(RangeIdentity.same(old, fresh + "&id=AB"))
+        for (field in listOf("id=AB","itag=251","clen=2563997","lmt=10","mime=audio","https","googlevideo.com")) {
+            assertFalse(RangeIdentity.same(old, fresh.replace(field, "changed")))
+        }
+    }
+''')
