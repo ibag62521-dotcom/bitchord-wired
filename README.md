@@ -8,12 +8,16 @@ BitChord Link는 앱 내부 네트워크 설정과 연결 안정성을 개선하
 
 | 플랫폼 | 최신 테스트 빌드 | 설치 |
 | --- | --- | --- |
-| Android (ARM64) | 1.11.1.12 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Android-arm64-v8a.apk) |
-| Windows 11 (x64) | 1.11.0 Account Radio · 기반 BitChord PC 1.11 | [EXE 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Windows-x64.exe) |
+| Android (ARM64) | 1.11.1.19 · 기반 BitChord 1.11.1 | [APK 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Android-arm64-v8a.apk) |
+| Windows 11 (x64) | 1.11.0.5 MultiServer · 기반 BitChord PC 1.11 | [EXE 다운로드](https://github.com/ibag62521-dotcom/bitchord-wired/releases/latest/download/BitChord-Link-Windows-x64.exe) |
 
 [전체 릴리스 / 이전 버전](https://github.com/ibag62521-dotcom/bitchord-wired/releases) · [다운로드 안내](https://ibag62521-dotcom.github.io/bitchord-wired/) · [변경 기록](CHANGELOG-LINK.md) · [소스와 라이선스](SOURCE-LINK.md)
 
 Android는 ARM64 기기용 APK입니다. 이전 Link 설치와 서명이 같을 때 업데이트할 수 있습니다. Windows는 앱을 종료한 뒤 EXE를 실행하세요. Windows 설치 프로그램은 Authenticode 서명이 없습니다. 보안 경고를 무시하거나 보호 기능을 해제하지 마세요. 해시가 일치하는지 확인하고 평가 후 사용하세요. 실기기 및 실제 계정 로그인·VPN 서버 연결은 모든 경우에 테스트되지 않았습니다.
+
+## MultiServer 업데이트
+
+네트워크 설정에서 WireGuard 파일을 최대 32개까지 등록할 수 있습니다. 곡별 재생 이력과 응답 속도를 바탕으로 서버를 고릅니다. 실제 재생 속도는 연결 상태에 따라 달라집니다.
 
 ## Account Radio 업데이트
 
