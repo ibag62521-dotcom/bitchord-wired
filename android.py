@@ -878,3 +878,263 @@ class SessionProxyRouterTest {
     }
 }
 ''')
+
+# 105: keep NewPipe exclusive, but schedule selected audio first.
+(s/'innertube/LinkQueue.kt').write_text('''package com.music.bitchord.data.innertube
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+internal class LinkQueue {
+    private class Ticket(val id: String, val audio: Boolean) {
+        val ready = CompletableDeferred<Unit>()
+    }
+    private val waiting = mutableListOf<Ticket>()
+    private var owner: Ticket? = null
+    private var selected: String? = null
+    private var promotions = 0
+
+    @Synchronized fun select(id: String?) { selected = id }
+    @Synchronized fun current(id: String) = id == selected
+
+    @Synchronized private fun enter(ticket: Ticket): Boolean {
+        if (owner == null) {
+            owner = ticket
+            return true
+        }
+        waiting.add(ticket)
+        return false
+    }
+
+    @Synchronized private fun leave(ticket: Ticket): Ticket? {
+        if (owner !== ticket) {
+            waiting.remove(ticket)
+            return null
+        }
+        val priority = waiting.indexOfFirst { it.audio && it.id == selected }
+        val index = if (priority > 0 && promotions < 3) priority else 0
+        promotions = if (index > 0) promotions + 1 else 0
+        owner = if (waiting.isEmpty()) null else waiting.removeAt(index)
+        return owner
+    }
+
+    suspend fun <T> runTurn(id: String, audio: Boolean, block: suspend () -> T): T {
+        val ticket = Ticket(id,audio)
+        try {
+            if (!enter(ticket)) ticket.ready.await()
+            currentCoroutineContext().ensureActive()
+            return block()
+        } finally {
+            leave(ticket)?.ready?.complete(Unit)
+        }
+    }
+}
+
+internal class LinkRouteHistory {
+    private var missedAt: Long? = null
+    @Synchronized fun reset() { missedAt = null }
+    @Synchronized fun refused(now: Long) { missedAt = now }
+    @Synchronized fun delayMs(base: Long, now: Long, foreground: Boolean, premium: Boolean): Long {
+        if (!foreground) return base
+        val recent = missedAt?.let { now - it in 0L..59999L } == true
+        if (recent) return if (premium) 450L else 80L
+        return minOf(base, if (premium) 1250L else 550L)
+    }
+}
+''')
+p=s/'innertube/LinkTiming.kt'
+edit(p,'    grace: (T) -> Long, prefer: (T, T) -> Boolean,','''    grace: (T) -> Long, prefer: (T, T) -> Boolean,
+    early: Deferred<Unit>? = null,''')
+edit(p,'    if (lag > 0 && withTimeoutOrNull(lag) { primary.join() } != null) {','''    if (lag > 0 && withTimeoutOrNull(lag) {
+            select<Boolean> {
+                primary.onJoin { true }
+                if (early != null) early.onJoin { false }
+            }
+        } == true) {''')
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    private val extractionGate = Mutex()', '''    private val extractionGate = LinkQueue()
+    private val linkHistory = LinkRouteHistory()
+    private val linkSignals = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    fun selectLinkAudio(id: String?) = extractionGate.select(id)
+
+    private suspend fun <T> linkTurn(id: String, audio: Boolean, block: suspend () -> T): T {
+        val queued = MonotonicClock.nowMs()
+        return extractionGate.runTurn(id, audio) {
+            val entered = MonotonicClock.nowMs()
+            try {
+                block()
+            } finally {
+                val finished = MonotonicClock.nowMs()
+                TrackLog.d(TAG, "TIMING Link queueMs=" + (entered - queued) +
+                    " extractMs=" + (finished - entered) + " audio=" + audio +
+                    " selected=" + extractionGate.current(id), about = id)
+            }
+        }
+    }''')
+edit(p,'    ): Stream = extractionGate.withLock {','    ): Stream = linkTurn(videoId, true) {')
+t=p.read_text()
+assert t.count('extractionGate.withLock {') == 2
+assert t.count('        linkTiming.reset()') == 2
+p.write_text(t.replace('extractionGate.withLock {','linkTurn(videoId, false) {').replace('        linkTiming.reset()', '        linkTiming.reset()\n        linkHistory.reset()'))
+edit(p,'        val lag = linkPolicy.lag(timing.lag(started), logged, premium)','''        val lag = linkHistory.delayMs(linkPolicy.lag(timing.lag(started), logged, premium),
+            started, extractionGate.current(videoId), premium)''')
+edit(p,'        val ceiling = maxKbps()\n        val primary = resolverScope.async', '''        val ceiling = maxKbps()
+        val early = kotlinx.coroutines.CompletableDeferred<Unit>()
+        linkSignals[videoId] = early
+        val primary = resolverScope.async''')
+edit(p,'            timed("$videoId newPipeStream") { linkPipe(videoId) }','''            TrackLog.d(TAG, "TIMING Link pipeStartMs=" + (MonotonicClock.nowMs() - started) +
+                " refusal=" + early.isCompleted, about = videoId)
+            timed("$videoId newPipeStream") { linkPipe(videoId) }''')
+edit(p,'                { a, b -> a.kbps > b.kbps && a.kbps <= ceiling })','''                { a, b -> a.kbps > b.kbps && a.kbps <= ceiling }, early)''')
+edit(p,'            if (linkRejected(winner.first.url)) throw IOException("Audio URL retired")','''            if (linkRejected(winner.first.url)) throw IOException("Audio URL retired")
+            if (!winner.second && extractionGate.current(videoId)) linkHistory.reset()''')
+edit(p,'            primary.cancel()\n            pipe.cancel()', '''            linkSignals.remove(videoId, early)
+            primary.cancel()
+            pipe.cancel()''')
+edit(p,'                val found = probed.found','''                val found = probed.found
+                if (!uploaded && probed.verdict == Probe.REFUSED && !linkHold()) {
+                    linkSignals[videoId]?.complete(Unit)
+                    if (extractionGate.current(videoId)) linkHistory.refused(MonotonicClock.nowMs())
+                }''')
+edit(p,'        if (linkCheck(first.url) == Probe.OK) return first','''        if (timed("$videoId Link NewPipe probe") { linkCheck(first.url) } == Probe.OK) return first''')
+edit(p,'        if (linkCheck(alternate.url) == Probe.OK) return alternate','''        if (timed("$videoId Link alternate probe") { linkCheck(alternate.url) } == Probe.OK) return alternate''')
+# Avoid back-to-back retries for a single unusable client while a second path is running.
+edit(p,'        fun visionOsDue() = !linkHold() && !uploaded &&', '        fun visionOsDue() = !linkHold() && !linkTiming.paused(MonotonicClock.nowMs()) && !uploaded &&')
+edit(p,'            if (linkHold() || !Innertube.cookie.isNullOrBlank() || linkTiming.paused(MonotonicClock.nowMs())) return primary.await()', '''            if (linkHold() || linkSignals.containsKey(videoId) || !Innertube.cookie.isNullOrBlank() ||
+                linkTiming.paused(MonotonicClock.nowMs())) return primary.await()''')
+p=d/'playback/PlaybackService.kt'
+edit(p,'        val becameCurrent = mediaItem?.mediaId','''        val becameCurrent = mediaItem?.mediaId
+        StreamResolver.selectLinkAudio(mediaItem?.localConfiguration?.uri?.let {
+            if (it.isHierarchical) it.getQueryParameter("v") else null
+        } ?: becameCurrent)''')
+edit(p,'        val nextIndex = player.nextMediaItemIndex\n        val upcomingSongs', '''        if (!player.isPlaying) {
+            if (preferredPrefetchRequest != null) cancelPrefetch()
+            return
+        }
+        val nextIndex = player.nextMediaItemIndex
+        val upcomingSongs''')
+edit(p,'    override fun onDestroy() {','''    override fun onDestroy() {
+        StreamResolver.selectLinkAudio(null)''')
+p=d/'playback/AudioCache.kt'
+# Warm only the next track; skip the redundant second job when the byte warmer already owns it.
+t=p.read_text()
+i=t.index('                launch {\n                    delay(PREFETCH_DELAY_MS)\n                    for (id in videoIds.take(')
+j=t.index('\n            }\n        }\n    }',i)
+p.write_text(t[:i]+'''                if (!cacheBytes && warmed == null) {
+                    delay(PREFETCH_DELAY_MS)
+                    if (pendingQueue.firstOrNull() == next && !StreamResolver.linkHold() &&
+                        !isOffline() && !isComplete(next)) {
+                        runCatching { StreamResolver.resolve(next) }
+                            .onFailure { TrackLog.d(TAG, "queue warm-up skipped $next", about = next) }
+                    }
+                }'''+t[j:])
+
+# Share only in-flight token work. Keep session bindings exact; never log secrets or reuse a completed token.
+p=s/'innertube/InnerTubeXResolver.kt'
+edit(p,'import kotlinx.coroutines.async','import kotlinx.coroutines.async\nimport kotlinx.coroutines.ensureActive')
+edit(p,'            val provider = poTokens ?: return null','''            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val provider = poTokens ?: return null''')
+edit(p,'            val task = scope.async(start = CoroutineStart.LAZY) {','''            minting[key]?.let {
+                TrackLog.d(TAG, "Link token joined existing request", about = videoId)
+                return it.await()
+            }
+            val task = scope.async(start = CoroutineStart.LAZY) {
+                if (sessionGeneration.value != key.generation) throw CancellationException("InnerTube session changed")
+                TrackLog.d(TAG, "Link token started signed=" + !cookie.isNullOrBlank(), about = videoId)''')
+edit(p,'                task.cancel()\n                return active.await()', '''                task.cancel()
+                TrackLog.d(TAG, "Link token joined concurrent request", about = videoId)
+                return active.await()''')
+edit(p,'        _sessionGeneration.update { it + 1 }','''        _sessionGeneration.update { it + 1 }
+        minting.forEach { (key, task) ->
+            if (key.generation != sessionGeneration.value && minting.remove(key, task))
+                task.cancel(CancellationException("InnerTube session changed"))
+        }''')
+test=Path('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/QueueProxyRouterTest.kt')
+test.write_text('''package com.music.bitchord.data.innertube
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.test.assertFalse
+import kotlinx.coroutines.*
+
+class QueueProxyRouterTest {
+    @Test fun selectedAudioMovesAhead() = runBlocking {
+        val q = LinkQueue()
+        val seen = mutableListOf<String>()
+        q.runTurn("holder", false) {
+            launch(start=CoroutineStart.UNDISPATCHED) { q.runTurn("old",true) { seen.add("old") } }
+            launch(start=CoroutineStart.UNDISPATCHED) { q.runTurn("new",false) { seen.add("picture") } }
+            launch(start=CoroutineStart.UNDISPATCHED) { q.runTurn("new",true) { seen.add("audio") } }
+            q.select("new")
+            assertTrue(seen.isEmpty())
+        }
+        coroutineContext.job.children.toList().joinAll()
+        assertEquals(listOf("audio","old","picture"),seen)
+    }
+
+    @Test fun cancellationReleasesHandoff() = runBlocking {
+        val q = LinkQueue()
+        val seen = mutableListOf<Int>()
+        lateinit var head: Job
+        q.runTurn("holder",true) {
+            head = launch(start=CoroutineStart.UNDISPATCHED) { q.runTurn("1",true) { seen.add(1) } }
+            launch(start=CoroutineStart.UNDISPATCHED) { q.runTurn("2",true) { seen.add(2) } }
+        }
+        head.cancel()
+        withTimeout(2000) { q.runTurn("3",true) { seen.add(3) } }
+        assertEquals(listOf(2,3),seen)
+    }
+
+    @Test fun boundedPriority() = runBlocking {
+        val q = LinkQueue()
+        val seen = mutableListOf<Int>()
+        q.select("current")
+        q.runTurn("holder",true) {
+            for (i in 0..4) launch(start=CoroutineStart.UNDISPATCHED) {
+                q.runTurn(if (i == 0) "old" else "current",true) { seen.add(i) }
+            }
+        }
+        coroutineContext.job.children.toList().joinAll()
+        assertEquals(listOf(1,2,3,0,4),seen)
+    }
+
+    @Test fun fallbackWakesOnRefusal() = runBlocking {
+        val wake = CompletableDeferred<Unit>()
+        val primary = CompletableDeferred<Int?>()
+        val pipe = async(start=CoroutineStart.LAZY) { 160 }
+        val result = async(start=CoroutineStart.UNDISPATCHED) {
+            linkRace(primary,pipe,60000L,{0L},{a,b -> a>b},wake)
+        }
+        assertFalse(pipe.isActive)
+        wake.complete(Unit)
+        assertEquals(160 to true,withTimeout(2000) { result.await() })
+        primary.cancel()
+    }
+
+    @Test fun fastAccountDoesNotStartFallback() = runBlocking {
+        val primary = CompletableDeferred<Int?>()
+        primary.complete(256)
+        val pipe = async(start=CoroutineStart.LAZY) { 160 }
+        try {
+            assertEquals(256 to false,linkRace(primary,pipe,1000,{0L},{a,b -> a>b},CompletableDeferred<Unit>()))
+            assertFalse(pipe.isActive)
+            assertFalse(pipe.isCompleted)
+        } finally { pipe.cancel() }
+    }
+
+    @Test fun priorityExpires() {
+        val r = LinkRouteHistory()
+        assertEquals(550L,r.delayMs(1500,100,true,false))
+        r.refused(100)
+        assertEquals(80L,r.delayMs(1500,101,true,false))
+        assertEquals(450L,r.delayMs(2200,101,true,true))
+        assertEquals(1500L,r.delayMs(1500,101,false,false))
+        assertEquals(550L,r.delayMs(1500,60100,true,false))
+        r.refused(70000)
+        r.reset()
+        assertEquals(550L,r.delayMs(1500,70001,true,false))
+    }
+}
+''')
