@@ -543,3 +543,338 @@ class RangeProxyRouterTest {
     }
 }
 ''')
+
+# Link .104: bounded retries, login priority, network-aware prefetch.
+(s/'innertube/LinkPolicy.kt').write_text('''package com.music.bitchord.data.innertube
+
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+
+class LinkVerification : IOException("YouTube verification required")
+class LinkSessionReset : IOException("Playback session changed")
+
+internal class LinkPolicy {
+    private var until = Long.MIN_VALUE
+    private var lastNotice: Long? = null
+    private var slowSamples = 0
+    private val checked = LinkedHashMap<String, Long>()
+    @Synchronized fun challenge(now: Long) {
+        if (!held(now)) until = now + 300000L
+    }
+    @Synchronized fun held(now: Long) = now < until
+    @Synchronized fun notice(now: Long): Boolean {
+        if (lastNotice?.let { now - it < 30000L } == true) return false
+        lastNotice = now
+        return true
+    }
+    @Synchronized fun reset(session: Boolean) {
+        checked.clear()
+        slowSamples = 0
+        if (session) {
+            until = Long.MIN_VALUE
+            lastNotice = null
+        }
+    }
+    @Synchronized fun observed(url: String, now: Long, elapsed: Long) {
+        checked[url] = now
+        while (checked.size > 32) checked.remove(checked.keys.first())
+        slowSamples = (slowSamples + if (elapsed >= 1200) 1 else -1).coerceIn(0,3)
+    }
+    @Synchronized fun fresh(url: String, now: Long) = checked[url]?.let { now - it in 0L..30000L } == true
+    @Synchronized fun slow() = slowSamples >= 2
+    fun lag(base: Long, signed: Boolean, premium: Boolean) =
+        if (signed) (if (premium) 2200L else 1500L) + base / 2 else maxOf(base, 450L)
+    fun targetBytes(metered: Boolean, slow: Boolean, full: Int): Int =
+        if (metered && !slow) minOf(full, 4 * 1024 * 1024) else full
+}
+
+internal suspend fun <T> linkSessionRead(generation: () -> Int, read: suspend () -> T): T {
+    repeat(2) { attempt ->
+        val before = generation()
+        try {
+            val value = read()
+            if (before == generation()) return value
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (before == generation() && e.message?.contains("session changed", true) != true) throw e
+        } catch (e: Exception) {
+            if (before == generation()) throw e
+        }
+        if (attempt == 0) delay(250L)
+    }
+    throw LinkSessionReset()
+}
+''')
+p=s/'innertube/StreamResolver.kt'
+edit(p,'    private val linkTiming = LinkTiming()', '''    private val linkTiming = LinkTiming()
+    private val linkPolicy = LinkPolicy()
+    fun linkHold() = linkPolicy.held(MonotonicClock.nowMs())
+    fun linkNotice() = linkPolicy.notice(MonotonicClock.nowMs())
+    fun linkSlow() = linkPolicy.slow()
+    fun linkBuffer(metered: Boolean, slow: Boolean, full: Int) = linkPolicy.targetBytes(metered,slow,full)
+    fun linkNetworkChanged() {
+        linkPolicy.reset(false)
+        linkTiming.reset()
+        recent.clear()
+        Http.evictConnections()
+    }
+    private fun requireAnonymousAvailable() {
+        if (linkHold()) throw LinkVerification()
+    }
+    private fun checkChallenge(e: Exception) {
+        val challenge = generateSequence<Throwable>(e) { it.cause }.take(8).any {
+            it is LinkVerification || it is ReCaptchaException ||
+            it is org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException ||
+            it.message?.contains("confirm that you're not a bot", true) == true
+        }
+        if (challenge) {
+            if (!linkHold()) TrackLog.w(TAG,"Link anonymous requests paused for verification")
+            linkPolicy.challenge(MonotonicClock.nowMs())
+            throw LinkVerification()
+        }
+    }''')
+edit(p,'        val stream = coalescedResolve(videoId)', '''        val stream = linkSessionRead({ InnerTubeXResolver.sessionGeneration.value }) {
+            coalescedResolve(videoId)
+        }''')
+edit(p,'        InnerTubeXResolver.onSessionChanged()', '''        InnerTubeXResolver.onSessionChanged()
+        linkPolicy.reset(true)
+        inFlight.entries.toList().forEach { (id, work) ->
+            if (inFlight.remove(id, work)) work.cancel(CancellationException("InnerTube session changed"))
+        }''')
+edit(p,'        val lag = timing.lag(started)\\n        val premium = premiumAudio()'.replace('\\n','\n'),'''        val premium = premiumAudio()
+        val logged = !Innertube.cookie.isNullOrBlank()
+        val lag = linkPolicy.lag(timing.lag(started), logged, premium)
+        if (linkHold()) {
+            if (!logged) throw LinkVerification()
+            return linkPrimary(videoId) ?: throw LinkVerification()
+        }''')
+
+edit(p,'        fun visionOsDue() = !uploaded &&', '        fun visionOsDue() = !linkHold() && !uploaded &&')
+edit(p,'            if (linkTiming.paused(MonotonicClock.nowMs())) return primary.await()', '''            if (linkHold() || !Innertube.cookie.isNullOrBlank() || linkTiming.paused(MonotonicClock.nowMs())) return primary.await()''')
+edit(p,'                if (escalateToUpload && attempt == 0 && !uploaded &&','                if (!linkHold() && escalateToUpload && attempt == 0 && !uploaded &&')
+edit(p,'                val found = probed.found','''                val found = probed.found
+                if (linkHold() && probed.verdict != Probe.OK) return null''')
+edit(p,'                return extractStream(videoId, select)','''                requireAnonymousAvailable()
+                return extractStream(videoId, select)''')
+edit(p,'                // A verdict about the content, not about this minute.', '''                checkChallenge(e)
+                // A verdict about the content, not about this minute.''')
+edit(p,'        val first = newPipeStream(videoId, ::pickForQuality)','''        requireAnonymousAvailable()
+        val first = newPipeStream(videoId, ::pickForQuality)''')
+edit(p,'        val alternate = extractStream(videoId) { options ->','''        requireAnonymousAvailable()
+        val alternate = extractStream(videoId) { options ->''')
+edit(p,'            val requestStart = MonotonicClock.nowMs()', '''            requireAnonymousAvailable()
+            val requestStart = MonotonicClock.nowMs()''')
+edit(p,'                throw ReCaptchaException("reCaptcha Challenge requested", request.url())','''                linkPolicy.challenge(MonotonicClock.nowMs())
+                throw ReCaptchaException("reCaptcha Challenge requested", request.url())''')
+edit(p,'            extractor.fetchPage()\n            kotlinx.coroutines.currentCoroutineContext().ensureActive()', '''            requireAnonymousAvailable()
+            try { extractor.fetchPage() } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { checkChallenge(e); throw e }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()''')
+# Verify the failure-prone boundary once. Media3 opens the head on real demand.
+t=p.read_text()
+i=t.index('    private suspend fun linkCheck(url: String)')
+j=t.index('    private suspend fun linkPipe(',i)
+p.write_text(t[:i]+'''    private suspend fun linkCheck(url: String): Probe {
+        if (linkRejected(url)) return Probe.REFUSED
+        val start = MonotonicClock.nowMs()
+        if (linkPolicy.fresh(url, start)) return Probe.OK
+        val verdict = runInterruptible(Dispatchers.IO) { probe(url) }
+        val now = MonotonicClock.nowMs()
+        if (verdict == Probe.OK) linkPolicy.observed(url, now, now - start)
+        return verdict
+    }
+
+'''+t[j:])
+edit(p,'        if (linkRejected(url) || !linkPending.add(url)) return','''        if (linkHold() || linkRejected(url)) return
+        if (start == AUTH_BOUNDARY_BYTES && linkPolicy.fresh(url,MonotonicClock.nowMs())) return
+        if (start != AUTH_BOUNDARY_BYTES && !linkPolicy.slow()) return
+        if (!linkPending.add(url)) return''')
+p=s/'innertube/InnerTubeXResolver.kt'
+edit(p,'        if (signedInFirst(premiumOpus, uploaded, excludedClients)) {','''        if (StreamResolver.linkHold() && !uploaded) {
+            if (Innertube.cookie.isNullOrBlank() || anonymousOnly || excludedClients.any(::isSignedInClient) ||
+                MonotonicClock.nowMs() < signedInPausedUntil) return null
+            val account = extractor.extract(
+                videoId = videoId, hints = hints.copy(playbackClientOverrideId = SIGNED_IN_CLIENT),
+                excludedClients = excludedClients, audioQuality = audioQuality,
+                clientPlaybackNonce = generateClientPlaybackNonce(),
+            ) ?: return null
+            return if (account.sabrBootstrap == null) remember(videoId, account) else null
+        }
+        if (signedInFirst(premiumOpus, uploaded, excludedClients)) {''')
+
+edit(p,'        if (client != null) {','''        if (client != null) {
+            if (StreamResolver.linkHold() && !isSignedInClient(client)) return null''')
+p=d/'playback/AudioCache.kt'
+edit(p,'    fun isOffline(): Boolean {','''    internal fun linkMetered(): Boolean = runCatching {
+        appContext.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered ?: true
+    }.getOrDefault(true)
+
+    fun isOffline(): Boolean {''')
+edit(p,'''                        fetch(next, 0, PRELOAD_BYTES)
+                        fetchWhole(next)''','''                        if (!StreamResolver.linkHold() && !isOffline() && !isComplete(next) &&
+                            pendingQueue.firstOrNull() == next) {
+                            val limited = linkMetered() || StreamResolver.linkSlow()
+                            fetch(next, 0, if (limited) PRELOAD_BYTES / 4 else PRELOAD_BYTES)
+                            if (!limited && !StreamResolver.linkHold()) fetchWhole(next)
+                        }''')
+edit(p,'''                        if (id == next && warmed != null) continue''','''                        if (StreamResolver.linkHold() || isOffline()) break
+                        if (id != next && (linkMetered() || StreamResolver.linkSlow())) break
+                        if (isComplete(id) || (id == next && warmed != null)) continue''')
+edit(p,'            if (cacheWholeOnce(videoId)) return','''            if (StreamResolver.linkHold() || linkMetered() || StreamResolver.linkSlow()) return
+            if (cacheWholeOnce(videoId)) return''')
+edit(p,'            if (pendingQueue.firstOrNull() != videoId) return false','''            if (pendingQueue.firstOrNull() != videoId || StreamResolver.linkHold() ||
+                linkMetered() || StreamResolver.linkSlow()) return false''')
+p=d/'playback/PlaybackService.kt'
+edit(p,'    override fun onCreate() {\n        super.onCreate()', '''    private fun linkRouteStatus(): String = when {
+        com.music.bitchord.proxy.AppWireGuard.isBlocked -> "WireGuard blocked"
+        com.music.bitchord.proxy.AppWireGuard.isReady -> "WireGuard ready"
+        com.music.bitchord.data.proxy.ProxyRouter.selective -> "selective"
+        else -> "standard"
+    }
+
+    private val linkNetwork = object : android.net.ConnectivityManager.NetworkCallback() {
+        private var network: android.net.Network? = null
+        private var seen = false
+        override fun onAvailable(next: android.net.Network) {
+            if (seen && network != next) StreamResolver.linkNetworkChanged()
+            network = next
+            seen = true
+            TrackLog.d("BitChord", "Link network available, route=" + linkRouteStatus())
+        }
+        override fun onLost(lost: android.net.Network) {
+            if (lost == network) {
+                network = null
+                TrackLog.w("BitChord", "Link network lost, route=" + linkRouteStatus())
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        if (android.os.Build.VERSION.SDK_INT >= 24) runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)?.registerDefaultNetworkCallback(linkNetwork)
+        }''')
+edit(p,'    override fun onDestroy() {','''    override fun onDestroy() {
+        if (android.os.Build.VERSION.SDK_INT >= 24) runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(linkNetwork)
+        }''')
+edit(p,'        .setTargetBufferBytes(FAR_BUFFER_BYTES)','''        .setTargetBufferBytes(StreamResolver.linkBuffer(AudioCache.linkMetered(), StreamResolver.linkSlow(), FAR_BUFFER_BYTES))''')
+edit(p,'/* bufferForPlaybackAfterRebufferMs = */ RESUME_PLAYBACK_MS,','''/* bufferForPlaybackAfterRebufferMs = */ if (StreamResolver.linkSlow()) 3500 else RESUME_PLAYBACK_MS,''')
+edit(p,'        val uri = item.localConfiguration?.uri\n        val position = player.currentPosition.coerceAtLeast(0L)\n        if (error.cause is ManifestSourceRequired', '''        val uri = item.localConfiguration?.uri
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val causes = generateSequence<Throwable>(error) { it.cause }.take(12).toList()
+        val verification = causes.any { it is com.music.bitchord.data.innertube.LinkVerification }
+        val reset = causes.any { it is com.music.bitchord.data.innertube.LinkSessionReset }
+        if (verification || reset) {
+            player.pause()
+            TrackLog.w("BitChord", "Link paused verification=$verification sessionReset=$reset route=" + linkRouteStatus(), about = mediaId)
+            if (StreamResolver.linkNotice()) {
+                val message = if (verification)
+                    "YouTube 본인 확인이 필요합니다. 공식 앱에서 계정을 확인한 뒤 다시 재생해 주세요."
+                else "로그인 세션이 변경됐습니다. 계정을 확인하고 다시 재생해 주세요."
+                Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        if (error.cause is ManifestSourceRequired''')
+
+test=Path('shared/src/jvmTest/kotlin/com/music/bitchord/data/innertube/SessionProxyRouterTest.kt')
+test.write_text('''package com.music.bitchord.data.innertube
+
+import kotlin.test.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+
+class SessionProxyRouterTest {
+    @Test fun noAnonymousRetry() {
+        val p = LinkPolicy()
+        p.challenge(1)
+        p.challenge(20000)
+        assertTrue(p.held(300000))
+        assertFalse(p.held(300001))
+    }
+    @Test fun routeChangeKeepsChallenge() {
+        val p = LinkPolicy()
+        p.challenge(3)
+        p.reset(false)
+        assertTrue(p.held(4))
+        p.reset(true)
+        assertFalse(p.held(5))
+    }
+    @Test fun promptLimit() {
+        val p = LinkPolicy()
+        assertTrue(p.notice(1))
+        assertFalse(p.notice(5000))
+        assertTrue(p.notice(30001))
+    }
+    @Test fun accountPriority() {
+        val p = LinkPolicy()
+        assertTrue(p.lag(0,true,false) > p.lag(0,false,false))
+        assertTrue(p.lag(0,true,true) > p.lag(0,true,false))
+        assertTrue(p.lag(950,true,false) > p.lag(0,true,false))
+    }
+    @Test fun probeBoundToAddress() {
+        val p = LinkPolicy()
+        p.observed("a",100,500)
+        assertTrue(p.fresh("a",101))
+        assertFalse(p.fresh("b",101))
+        assertFalse(p.fresh("a",30101))
+        p.reset(false)
+        assertFalse(p.fresh("a",200))
+    }
+    @Test fun bufferSizing() {
+        val p = LinkPolicy()
+        val full = 8388608
+        assertEquals(full / 2,p.targetBytes(true,false,full))
+        p.observed("a",1201,1201)
+        assertFalse(p.slow())
+        p.observed("b",2500,1299)
+        assertTrue(p.slow())
+        assertEquals(full,p.targetBytes(true,p.slow(),full))
+        assertEquals(full,p.targetBytes(false,false,full))
+    }
+    @Test fun retryOnlyChangedSession() = runBlocking {
+        var runs = 0
+        val answer = linkSessionRead({0}) {
+            if (++runs == 1) throw CancellationException("InnerTube session changed")
+            42
+        }
+        assertEquals(42,answer)
+        assertEquals(2,runs)
+    }
+    @Test fun staleResultDropped() = runBlocking {
+        var epoch = 0
+        val answer = linkSessionRead({epoch}) {
+            if (epoch == 0) { epoch++; "stale" } else "fresh"
+        }
+        assertEquals("fresh",answer)
+    }
+    @Test fun stopAfterOneRestart() {
+        var calls = 0
+        assertFailsWith<LinkSessionReset> {
+            runBlocking {
+                linkSessionRead<Int>({0}) {
+                    calls++
+                    throw CancellationException("InnerTube session changed")
+                }
+            }
+        }
+        assertEquals(2,calls)
+    }
+    @Test fun skipIsNotSessionChange() {
+        var calls = 0
+        assertFailsWith<CancellationException> {
+            runBlocking {
+                linkSessionRead<Int>({0}) {
+                    calls++
+                    throw CancellationException("user skipped")
+                }
+            }
+        }
+        assertEquals(1,calls)
+    }
+}
+''')
